@@ -1,0 +1,9 @@
+{
+  "release": "1.0.26-rc.1",
+  "source_commit": "a6033c11621303cc22b74588edbcfaf6705e724b",
+  "history_included": false,
+  "regular_extension": "1.0.24",
+  "headless_extension": "1.0.26",
+  "headless_first_install_supported": false,
+  "license_added": false
+}

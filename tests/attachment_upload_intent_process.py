@@ -1,0 +1,62 @@
+"""Fixed synthetic Native-pipe harness, never a registered Chrome Host."""
+from contextlib import contextmanager
+from pathlib import Path
+import sys
+
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT))
+
+from bridge.attachment_drafts import AttachmentDrafts
+from bridge.attachment_repository import AttachmentJobRepository
+from bridge.attachment_store import AttachmentStore7
+from bridge.attachment_upload_intent import AttachmentUploadIntentSession
+from bridge.domain import BridgeError
+from bridge.native_protocol import read_message, write_message
+from bridge.poe_text import load_text_policy
+
+
+def main():
+    root=Path(sys.argv[1]).resolve()
+    marker=root/'.local/attachment-upload-intent-test.marker'
+    if not marker.is_file() or marker.read_bytes()!=b'SYNTHETIC_ATTACHMENT_UPLOAD_INTENT_ROOT\n': return 2
+    store=AttachmentStore7(root/'.local/state.sqlite3')
+    policy,owner=load_text_policy(root,'app')
+    if owner['app_id']!='app' or owner['user_id']!='alice': return 2
+    repo=AttachmentJobRepository(store,AttachmentDrafts(store,policy,None))
+    try:
+        with AttachmentUploadIntentSession(repo,poll_interval=0.1) as host:
+            write_message(sys.stdout.buffer,{'ok':True,'state':host.status['state']})
+            while (msg:=read_message(sys.stdin.buffer)) is not None:
+                if set(msg)=={'action','job'} and msg['action']=='start':
+                    job=msg['job']
+                    offer=host.start_transfer(job['task_id'],tab_id=job['tab_id'],document_id=job['document_id'],
+                        target_url=job['target_url'],observed_history_sha256=job['history_sha256'])
+                    write_message(sys.stdout.buffer,{'ok':True,'offer':offer})
+                elif set(msg)=={'action','request'} and msg['action']=='frame':
+                    write_message(sys.stdout.buffer,{'ok':True,'frame':host.request(msg['request'])})
+                elif set(msg)=={'action','request','fault'} and msg['action']=='intent':
+                    fault=msg['fault']
+                    if fault not in ('none','before_commit','after_commit'): raise BridgeError('SYNTHETIC_INTENT_FAULT_INVALID')
+                    original=store.transaction; first=[True]
+                    def barrier(stage):
+                        write_message(sys.stdout.buffer,{'checkpoint':stage})
+                        if read_message(sys.stdin.buffer)!={'action':'release'}: raise BridgeError('SYNTHETIC_INTENT_RELEASE_REQUIRED')
+                    @contextmanager
+                    def transaction():
+                        chosen=first[0]; first[0]=False
+                        with original() as c:
+                            yield c
+                            if chosen and fault=='before_commit': barrier('BEFORE_COMMIT')
+                        if chosen and fault=='after_commit': barrier('AFTER_COMMIT')
+                    with host._mutex:
+                        store.transaction=transaction
+                        try: result=host.record_upload_intent(msg['request'])
+                        finally: store.transaction=original
+                    write_message(sys.stdout.buffer,result)
+                else: raise BridgeError('SYNTHETIC_INTENT_REQUEST_INVALID')
+    except BridgeError as exc:
+        write_message(sys.stdout.buffer,{'ok':False,'code':exc.code}); return 2
+    return 0
+
+
+if __name__=='__main__': raise SystemExit(main())

@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "Feishu Poe Bridge",
+  "version": "1.0.24",
+  "version_name": "1.0.24 待验收候选版",
+  "minimum_chrome_version": "132",
+  "description": "同企业飞书私聊话题经本机串行接入原 Poe 网页，支持通用附件和冻结配置。日常服务需首次启用。",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "nativeMessaging",
+    "storage",
+    "alarms",
+    "tabGroups"
+  ],
+  "optional_host_permissions": ["https://poe.com/*"],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Feishu Poe Bridge"
+  }
+}

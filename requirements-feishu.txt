@@ -1,0 +1,4 @@
+# Optional direct dependency; SDK builders and frames are tested offline.
+# For the verified Windows x64 / Python 3.12 environment, install the hashed
+# requirements-feishu-win-py312.lock.txt instead. Field coverage is listed in release notes.
+lark-oapi==1.7.3

@@ -1,0 +1,2 @@
+# Windows development may preserve CRLF; still reject trailing spaces and blank EOF lines.
+* whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol

@@ -1,0 +1,452 @@
+{
+  "source": "@Chrome AX and read-only DOM in original Chrome",
+  "recorded_at": 1789113455.123892,
+  "source_sha256": "b3fbec96724c4fa703e06a5cf44b1ef15be4c365759aca6dda5fdc4380ea3fce",
+  "scope": "blank page only; no API, network interception or page script reading",
+  "samples": [
+    {
+      "entry_id": "Claude-Fable-5.1",
+      "display_name": "Claude-Fable-5.1",
+      "url": "https://poe.com/Claude-Fable-5.1",
+      "heading_text": "Claude-Fable-5.1",
+      "bot_entry_links": [
+        "/?bot=Claude-Fable-5.1"
+      ],
+      "observed": {
+        "main": {
+          "tag": "main",
+          "class": "SidebarLayout_main__0ZApe",
+          "role": null
+        },
+        "heading": {
+          "tag": "h2",
+          "class": "BotInfoCardHeader_botName__IPFrb",
+          "role": null
+        },
+        "input": {
+          "tag": "textarea",
+          "class": "GrowingTextArea_textArea__ZWQbP",
+          "placeholder": "Message",
+          "role": null,
+          "aria-label": null,
+          "disabled": false,
+          "value": ""
+        },
+        "send": {
+          "tag": "button",
+          "aria-label": "Send message",
+          "role": null,
+          "disabled": true,
+          "class": "Button_root__gehqi Button_ghost__HfLjW Button_sm__pnhBl Button_center__7AYfG Button_isDisabled__R_CeV Button_showIconOnly-always__xA9TQ"
+        },
+        "input_ancestors": [
+          [
+            "div",
+            "GrowingTextArea_growWrap__im5W3 ChatMessageInputContainer_textArea__fNi6E"
+          ],
+          [
+            "div",
+            "ChatMessageInputContainer_inputContainer__s2AGa"
+          ],
+          [
+            "div",
+            "ChatMessageInputFooter_footer__v4dFF"
+          ],
+          [
+            "div",
+            "ChatPageMainFooter_footerInner__BEj26"
+          ],
+          [
+            "div",
+            "ChatPageMainFooter_footerWrapper__RH5Dq"
+          ],
+          [
+            "footer",
+            "ChatPageMainFooter_footer__HBGcX"
+          ],
+          [
+            "div",
+            "ChatPageMainColumn_column__ZWl1P"
+          ],
+          [
+            "div",
+            "ChatPageMainColumn_scrollSectionOverflow__owAoH"
+          ],
+          [
+            "div",
+            "CanvasSidebarLayout_chat-column__h7mVE"
+          ],
+          [
+            "div",
+            "CanvasSidebarLayout_container___UeKJ"
+          ],
+          [
+            "div",
+            "SidebarLayout_wrapper__LeEqV"
+          ],
+          [
+            "main",
+            "SidebarLayout_main__0ZApe"
+          ]
+        ],
+        "composer_aria_labels": [
+          "Clear context",
+          "Select attachment",
+          "Mention bot",
+          "Additional input",
+          "Send message"
+        ],
+        "new_chat_text_visible": true,
+        "account_menu_visible": true,
+        "login_or_challenge_prompt_visible": false,
+        "blocking_dialogs": [],
+        "payment_block_visible": false,
+        "paid_send_eligibility_verified": false,
+        "message_rows": [],
+        "message_selectors_observed_empty": [
+          "[id^=\"message-\"]",
+          "[data-message-id]"
+        ],
+        "answer_layout_observed": false,
+        "answer_layout_gap": "No existing synthetic answer on these new tabs. No question sent for sampling.",
+        "parameters_panel_opened": false,
+        "parameters_changed": false,
+        "questions_sent": 0,
+        "files_selected": 0
+      }
+    },
+    {
+      "entry_id": "Gemini-3.8-Flash",
+      "display_name": "Gemini-3.8-Flash",
+      "url": "https://poe.com/Gemini-3.8-Flash",
+      "heading_text": "Gemini-3.8-Flash",
+      "bot_entry_links": [
+        "/?bot=Gemini-3.8-Flash"
+      ],
+      "observed": {
+        "main": {
+          "tag": "main",
+          "class": "SidebarLayout_main__0ZApe",
+          "role": null
+        },
+        "heading": {
+          "tag": "h2",
+          "class": "BotInfoCardHeader_botName__IPFrb",
+          "role": null
+        },
+        "input": {
+          "tag": "textarea",
+          "class": "GrowingTextArea_textArea__ZWQbP",
+          "placeholder": "Message",
+          "role": null,
+          "aria-label": null,
+          "disabled": false,
+          "value": ""
+        },
+        "send": {
+          "tag": "button",
+          "aria-label": "Send message",
+          "role": null,
+          "disabled": true,
+          "class": "Button_root__gehqi Button_ghost__HfLjW Button_sm__pnhBl Button_center__7AYfG Button_isDisabled__R_CeV Button_showIconOnly-always__xA9TQ"
+        },
+        "input_ancestors": [
+          [
+            "div",
+            "GrowingTextArea_growWrap__im5W3 ChatMessageInputContainer_textArea__fNi6E"
+          ],
+          [
+            "div",
+            "ChatMessageInputContainer_inputContainer__s2AGa"
+          ],
+          [
+            "div",
+            "ChatMessageInputFooter_footer__v4dFF"
+          ],
+          [
+            "div",
+            "ChatPageMainFooter_footerInner__BEj26"
+          ],
+          [
+            "div",
+            "ChatPageMainFooter_footerWrapper__RH5Dq"
+          ],
+          [
+            "footer",
+            "ChatPageMainFooter_footer__HBGcX"
+          ],
+          [
+            "div",
+            "ChatPageMainColumn_column__ZWl1P"
+          ],
+          [
+            "div",
+            "ChatPageMainColumn_scrollSectionOverflow__owAoH"
+          ],
+          [
+            "div",
+            "CanvasSidebarLayout_chat-column__h7mVE"
+          ],
+          [
+            "div",
+            "CanvasSidebarLayout_container___UeKJ"
+          ],
+          [
+            "div",
+            "SidebarLayout_wrapper__LeEqV"
+          ],
+          [
+            "main",
+            "SidebarLayout_main__0ZApe"
+          ]
+        ],
+        "composer_aria_labels": [
+          "Clear context",
+          "Select attachment",
+          "Mention bot",
+          "Additional input",
+          "Send message"
+        ],
+        "new_chat_text_visible": true,
+        "account_menu_visible": true,
+        "login_or_challenge_prompt_visible": false,
+        "blocking_dialogs": [],
+        "payment_block_visible": false,
+        "paid_send_eligibility_verified": false,
+        "message_rows": [],
+        "message_selectors_observed_empty": [
+          "[id^=\"message-\"]",
+          "[data-message-id]"
+        ],
+        "answer_layout_observed": false,
+        "answer_layout_gap": "No existing synthetic answer on these new tabs. No question sent for sampling.",
+        "parameters_panel_opened": false,
+        "parameters_changed": false,
+        "questions_sent": 0,
+        "files_selected": 0
+      }
+    },
+    {
+      "entry_id": "Grok-4.6",
+      "display_name": "Grok-4.6",
+      "url": "https://poe.com/Grok-4.6",
+      "heading_text": "Grok-4.6",
+      "bot_entry_links": [
+        "/?bot=Grok-4.6"
+      ],
+      "observed": {
+        "main": {
+          "tag": "main",
+          "class": "SidebarLayout_main__0ZApe",
+          "role": null
+        },
+        "heading": {
+          "tag": "h2",
+          "class": "BotInfoCardHeader_botName__IPFrb",
+          "role": null
+        },
+        "input": {
+          "tag": "textarea",
+          "class": "GrowingTextArea_textArea__ZWQbP",
+          "placeholder": "Message",
+          "role": null,
+          "aria-label": null,
+          "disabled": false,
+          "value": ""
+        },
+        "send": {
+          "tag": "button",
+          "aria-label": "Send message",
+          "role": null,
+          "disabled": true,
+          "class": "Button_root__gehqi Button_ghost__HfLjW Button_sm__pnhBl Button_center__7AYfG Button_isDisabled__R_CeV Button_showIconOnly-always__xA9TQ"
+        },
+        "input_ancestors": [
+          [
+            "div",
+            "GrowingTextArea_growWrap__im5W3 ChatMessageInputContainer_textArea__fNi6E"
+          ],
+          [
+            "div",
+            "ChatMessageInputContainer_inputContainer__s2AGa"
+          ],
+          [
+            "div",
+            "ChatMessageInputFooter_footer__v4dFF"
+          ],
+          [
+            "div",
+            "ChatPageMainFooter_footerInner__BEj26"
+          ],
+          [
+            "div",
+            "ChatPageMainFooter_footerWrapper__RH5Dq"
+          ],
+          [
+            "footer",
+            "ChatPageMainFooter_footer__HBGcX"
+          ],
+          [
+            "div",
+            "ChatPageMainColumn_column__ZWl1P"
+          ],
+          [
+            "div",
+            "ChatPageMainColumn_scrollSectionOverflow__owAoH"
+          ],
+          [
+            "div",
+            "CanvasSidebarLayout_chat-column__h7mVE"
+          ],
+          [
+            "div",
+            "CanvasSidebarLayout_container___UeKJ"
+          ],
+          [
+            "div",
+            "SidebarLayout_wrapper__LeEqV"
+          ],
+          [
+            "main",
+            "SidebarLayout_main__0ZApe"
+          ]
+        ],
+        "composer_aria_labels": [
+          "Clear context",
+          "Select attachment",
+          "Mention bot",
+          "Additional input",
+          "Send message"
+        ],
+        "new_chat_text_visible": true,
+        "account_menu_visible": true,
+        "login_or_challenge_prompt_visible": false,
+        "blocking_dialogs": [],
+        "payment_block_visible": false,
+        "paid_send_eligibility_verified": false,
+        "message_rows": [],
+        "message_selectors_observed_empty": [
+          "[id^=\"message-\"]",
+          "[data-message-id]"
+        ],
+        "answer_layout_observed": false,
+        "answer_layout_gap": "No existing synthetic answer on these new tabs. No question sent for sampling.",
+        "parameters_panel_opened": false,
+        "parameters_changed": false,
+        "questions_sent": 0,
+        "files_selected": 0
+      }
+    },
+    {
+      "entry_id": "muse-spark-1-1",
+      "display_name": "Muse-Spark-1.1",
+      "url": "https://poe.com/muse-spark-1-1",
+      "heading_text": "Muse-Spark-1.1",
+      "bot_entry_links": [
+        "/?bot=muse-spark-1-1"
+      ],
+      "observed": {
+        "main": {
+          "tag": "main",
+          "class": "SidebarLayout_main__0ZApe",
+          "role": null
+        },
+        "heading": {
+          "tag": "h2",
+          "class": "BotInfoCardHeader_botName__IPFrb",
+          "role": null
+        },
+        "input": {
+          "tag": "textarea",
+          "class": "GrowingTextArea_textArea__ZWQbP",
+          "placeholder": "Message",
+          "role": null,
+          "aria-label": null,
+          "disabled": false,
+          "value": ""
+        },
+        "send": {
+          "tag": "button",
+          "aria-label": "Send message",
+          "role": null,
+          "disabled": true,
+          "class": "Button_root__gehqi Button_ghost__HfLjW Button_sm__pnhBl Button_center__7AYfG Button_isDisabled__R_CeV Button_showIconOnly-always__xA9TQ"
+        },
+        "input_ancestors": [
+          [
+            "div",
+            "GrowingTextArea_growWrap__im5W3 ChatMessageInputContainer_textArea__fNi6E"
+          ],
+          [
+            "div",
+            "ChatMessageInputContainer_inputContainer__s2AGa"
+          ],
+          [
+            "div",
+            "ChatMessageInputFooter_footer__v4dFF"
+          ],
+          [
+            "div",
+            "ChatPageMainFooter_footerInner__BEj26"
+          ],
+          [
+            "div",
+            "ChatPageMainFooter_footerWrapper__RH5Dq"
+          ],
+          [
+            "footer",
+            "ChatPageMainFooter_footer__HBGcX"
+          ],
+          [
+            "div",
+            "ChatPageMainColumn_column__ZWl1P"
+          ],
+          [
+            "div",
+            "ChatPageMainColumn_scrollSectionOverflow__owAoH"
+          ],
+          [
+            "div",
+            "CanvasSidebarLayout_chat-column__h7mVE"
+          ],
+          [
+            "div",
+            "CanvasSidebarLayout_container___UeKJ"
+          ],
+          [
+            "div",
+            "SidebarLayout_wrapper__LeEqV"
+          ],
+          [
+            "main",
+            "SidebarLayout_main__0ZApe"
+          ]
+        ],
+        "composer_aria_labels": [
+          "Clear context",
+          "Select attachment",
+          "Mention bot",
+          "Additional input",
+          "Send message"
+        ],
+        "new_chat_text_visible": true,
+        "account_menu_visible": true,
+        "login_or_challenge_prompt_visible": false,
+        "blocking_dialogs": [],
+        "payment_block_visible": false,
+        "paid_send_eligibility_verified": false,
+        "message_rows": [],
+        "message_selectors_observed_empty": [
+          "[id^=\"message-\"]",
+          "[data-message-id]"
+        ],
+        "answer_layout_observed": false,
+        "answer_layout_gap": "No existing synthetic answer on these new tabs. No question sent for sampling.",
+        "parameters_panel_opened": false,
+        "parameters_changed": false,
+        "questions_sent": 0,
+        "files_selected": 0
+      }
+    }
+  ]
+}

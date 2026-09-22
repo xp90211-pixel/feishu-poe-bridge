@@ -1,0 +1,38 @@
+[
+  {
+    "id": "mock-a",
+    "label": "模拟机器人 A（不调用 Poe）",
+    "adapter": "mock",
+    "enabled": true,
+    "verified_on_poe": false,
+    "parameters": {
+      "response_style": {
+        "type": "enum",
+        "values": [
+          "short",
+          "detailed"
+        ],
+        "scope": "mock"
+      }
+    },
+    "attachment_mimes": []
+  },
+  {
+    "id": "mock-b",
+    "label": "模拟机器人 B（不调用 Poe）",
+    "adapter": "mock",
+    "enabled": true,
+    "verified_on_poe": false,
+    "parameters": {
+      "response_style": {
+        "type": "enum",
+        "values": [
+          "short",
+          "detailed"
+        ],
+        "scope": "mock"
+      }
+    },
+    "attachment_mimes": []
+  }
+]
