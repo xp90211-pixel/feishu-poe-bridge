@@ -3,13 +3,16 @@
 import {inspectDailyIdleHome} from './daily-idle-home.mjs';
 import {ensureDailyWindow,assertDailyWindow} from './daily-window.mjs';
 import {checkLogin} from './daily-login-check.mjs';
-import {shutdownHeadlessWindows} from './daily-headless-windows.mjs';
+import {shutdownHeadlessWindows,ensureHeadlessBootstrap} from './daily-headless-windows.mjs';
+import {ResultCheck,IMAGE_READER_CAPABILITY} from './daily-result-check.mjs';
+import {receiveOriginalImage} from './daily-image-client.mjs';
 const ORIGIN={origins:['https://poe.com/*']};
 const CODE=/^[A-Z][A-Z0-9_]{0,95}$/;
 const fail=code=>Object.assign(new Error(code),{code});
 const safe=error=>typeof error?.code==='string'&&CODE.test(error.code)?error.code:'DAILY_CLIENT_FAILED';
 const allowed=url=>typeof url==='string'&&/^https:\/\/poe\.com\/(?:[A-Za-z0-9_.-]{1,100}|chat\/[A-Za-z0-9]{8,64})$/.test(url);
 const isVideo=job=>['omni-video-v1','omni-video-v2'].includes(job.model.profile);
+const isImage=job=>job.model.profile==='sunburst-image-v1';
 const PENDING_REASONS={
   prepare:new Set(['panel_absent','panel_initial','parameter_readback','panel_closing']),
   verify_parameters:new Set(['panel_absent','panel_initial','panel_closing']),
@@ -19,17 +22,20 @@ const PENDING_REASONS={
 
 export class DailyNativeClient {
   constructor({chromeAPI,connect,otherBusy=()=>false,clock=()=>Date.now(),
-    pause=ms=>new Promise(resolve=>setTimeout(resolve,ms)),page=null,headless=false,loginCheck=checkLogin}) {
+    pause=ms=>new Promise(resolve=>setTimeout(resolve,ms)),page=null,headless=false,loginCheck=checkLogin,
+    resultCheck=options=>new ResultCheck(options)}) {
     this.chrome=chromeAPI;this.connect=connect;this.otherBusy=otherBusy;this.clock=clock;this.pause=pause;
     this.page=page;this.port=null;this.pending=null;this.session=null;this.seq=0;
     this.running=false;this.stopping=false;this.job=null;this.tab=null;this.documentId=null;
     this.code='DAILY_STOPPED';this.completed=0;
     this.windowExecution=false;
     this.headless=headless;this.loginCheck=loginCheck;this.loginPaused=false;
+    this.resultCheck=resultCheck;this.recheckAvailable=false;
+    this.imageAvailable=false;this.imageActive=false;
   }
   get busy(){return Boolean(this.port||this.running||this.job);}
   status(){return {ok:this.running,state:this.running?'RUNNING':'STOPPED',code:this.code,
-    mode:'daily_private_topics',completed:this.completed,task_active:Boolean(this.job)};}
+    mode:'daily_private_topics',completed:this.completed,task_active:Boolean(this.job||this.imageActive)};}
   async request(action,fields={}) {
     if (!this.port||this.pending) throw fail('DAILY_NATIVE_NOT_READY');
     const seq=++this.seq, port=this.port;
@@ -69,11 +75,36 @@ export class DailyNativeClient {
       if (this.port===port) {this.code='DAILY_NATIVE_DISCONNECTED';this.disconnect();}
     });
     const hello=await this.request('hello',{video_capability:'omni-mp4-v1',reference_capability:'omni-reference-v1',
-      recovery_capability:'omni-result-recovery-v1',link_capability:'omni-link-v1',
+      recovery_capability:'omni-result-recovery-v1',link_capability:'omni-link-v1',wait_capability:'daily-result-wait-v1',
+      models_capability:'daily-models-20260923-v1',
+      image_capability:IMAGE_READER_CAPABILITY,
       ...(this.headless?{headless_capability:'dedicated-headless-v1'}:{})});
     if (typeof hello.session!=='string'||!/^[0-9a-f]{32}$/.test(hello.session)) throw fail('DAILY_NATIVE_RESPONSE_INVALID');
     this.session=hello.session;
+    this.recheckAvailable=hello.result_wait_available===true;
+    this.imageAvailable=hello.image_browser_available===true;
+    if(!this.recheckAvailable)throw fail('DAILY_WAIT_UPGRADE_REQUIRED');
     if(this.headless!==(hello.headless_required===true))throw fail('DAILY_BROWSER_MODE_CHANGED');
+    if(hello.image_read){
+      this.running=true;
+      // Interrupted original-file reads retain their exact page. Close only
+      // after rechecking that page; never restart upload or generation here.
+      const saved=hello.image_read;
+      const borrowed=saved.borrowed?this.resultCheck({chromeAPI:this.chrome,job:saved.job,binding:saved.binding,
+        originalTab:hello.dirty?.tab_id,reader:saved.reader,clock:this.clock,pause:this.pause,
+        ping:()=>this.request('ping'),live:()=>this.running&&!this.stopping}):null;
+      await receiveOriginalImage(this,saved,borrowed,{cleanupOnly:true});
+    }
+    if (hello.dirty?.result_wait) {
+      try {await this.resumeWaiting(hello.dirty);}
+      catch(error){
+        if(this.port&&!['DAILY_CLIENT_STOPPING','DAILY_NATIVE_TIMEOUT','DAILY_NATIVE_DISCONNECTED','DAILY_PAGE_OPERATION_TIMEOUT'].includes(safe(error))){
+          try{await this.request('fail',{task_id:hello.dirty.task_id,code:safe(error)});}catch{}
+        }
+        throw error;
+      }
+      hello.dirty=null;
+    }
     if (hello.link_recovery) {
       if(hello.dirty)throw fail('DAILY_EXECUTOR_CLEANUP_REQUIRED');
       await this.recoverVideo(hello.link_recovery,true);
@@ -122,7 +153,7 @@ export class DailyNativeClient {
     if(this.headless)await this.checkHeadlessLogin();
   }
   async quiesceHeadless(){
-    if(!this.headless||this.job)throw fail('DAILY_EXECUTOR_BUSY');
+    if(!this.headless||this.job||this.imageActive)throw fail('DAILY_EXECUTOR_BUSY');
     this.loginPaused=true;this.running=false;
     await this.chrome.storage.session.set({dailyHeadlessPaused:true});
     await shutdownHeadlessWindows(this.chrome,async()=>{
@@ -375,8 +406,214 @@ export class DailyNativeClient {
     if(ended.complete!==true||ended.result_type!=='video_link')throw fail('DAILY_NATIVE_RESPONSE_INVALID');
     return true;
   }
+  async heartbeatPause(ms) {
+    const until=this.clock()+ms;
+    while(this.clock()<until){
+      if(!this.running||this.stopping)throw fail('DAILY_CLIENT_STOPPING');
+      await this.request('ping');
+      await this.pause(Math.min(3000,until-this.clock()));
+    }
+  }
+  async finishFromReader(checker,binding,result,{recorded=false}={}) {
+    const task_id=this.job.task_id;
+    if((await this.invoke('verify_result_close',{binding})).close_safe!==true)throw fail('DAILY_WAIT_ORIGINAL_UNVERIFIED');
+    if(recorded){
+      if(!isImage(this.job))throw fail('DAILY_WAIT_RESULT_UNVERIFIED');
+    }else if(isVideo(this.job)&&result.available===false){
+      await this.receiveReaderVideo(checker,binding,result.video);
+    }else{
+      const proof=isVideo(this.job)?{binding,url:result.url,checked_at_ms:result.checked_at_ms,video:result.video}
+        :isImage(this.job)?{binding,images:result.images}:{binding,answer:result.answer};
+      if((await this.request('wait_complete',{task_id,reader:checker.reader,proof})).complete!==true)
+        throw fail('DAILY_NATIVE_RESPONSE_INVALID');
+    }
+    // Delivery has its own durable outbox. Waiting never invokes Poe again.
+    while(this.running&&!this.stopping){
+      if(isImage(this.job)&&this.imageAvailable){
+        const {image_read}=await this.request('image_poll',{task_id,reader:checker.reader});
+        if(image_read)await receiveOriginalImage(this,image_read,checker);
+      }
+      const status=await this.request('wait_delivery',{task_id});
+      if(status.delivery_state==='SENT')break;
+      if(status.delivery_state!=='PENDING')throw fail('DAILY_WAIT_DELIVERY_UNCONFIRMED');
+      await this.heartbeatPause(3000);
+    }
+    if(!this.running||this.stopping)throw fail('DAILY_CLIENT_STOPPING');
+    if(this.headless)await ensureHeadlessBootstrap(this.chrome);
+    await checker.close();
+    if((await this.invoke('verify_result_close',{binding})).close_safe!==true)throw fail('DAILY_WAIT_ORIGINAL_UNVERIFIED');
+    const original=await this.chrome.tabs.get(this.tab);
+    await assertDailyWindow(this.chrome,original);
+    await this.chrome.tabs.remove(this.tab);
+    const tabs=await this.chrome.tabs.query({}),windows=await this.chrome.windows.getAll({populate:false});
+    if(tabs.some(tab=>tab.id===this.tab)||windows.some(window=>window.id===original.windowId))throw fail('DAILY_WAIT_CLOSE_UNVERIFIED');
+    const released=await this.request('wait_release',{task_id});
+    if(released.released!==true||released.page_cleanup_verified!==false)throw fail('DAILY_NATIVE_RESPONSE_INVALID');
+    await this.chrome.storage.local.remove('dailyTabId');
+    await this.chrome.storage.session.remove('dailyOwnedTab');
+    await this.chrome.storage.session.remove('dailyOwnedWindow');
+    this.completed++;this.code='DAILY_READY';this.job=null;this.documentId=null;this.tab=null;
+  }
+  async receiveReaderVideo(checker,binding,video){
+    const task_id=this.job.task_id,reader=checker.reader;
+    const {transfer_id}=await this.request('wait_video_begin',{task_id,reader,proof:{binding,video}});
+    if(!/^[0-9a-f]{32}$/.test(transfer_id??''))throw fail('DAILY_NATIVE_RESPONSE_INVALID');
+    let size=0;
+    try{
+      await checker.call('result_video_open',{task_id});
+      while(this.running&&!this.stopping){
+        await this.request('ping');
+        const frame=await checker.call('result_video_read',{task_id,offset:size});
+        if(frame.done===true){
+          if(!Number.isSafeInteger(frame.size)||frame.size!==size||size<=0)throw fail('DAILY_VIDEO_DOWNLOAD_INCOMPLETE');
+          const ended=await this.request('wait_video_end',{task_id,reader,transfer_id,size});
+          if(ended.complete!==true)throw fail('DAILY_NATIVE_RESPONSE_INVALID');
+          return;
+        }
+        if(frame.done!==false||frame.offset!==size||typeof frame.data!=='string'||frame.data.length>21848
+          ||!Number.isSafeInteger(frame.size)||frame.size<=size||frame.size-size>16384)throw fail('DAILY_VIDEO_CHUNK_INVALID');
+        const ack=await this.request('wait_video_chunk',{task_id,reader,transfer_id,offset:size,data:frame.data});
+        if(ack.received_bytes!==frame.size)throw fail('DAILY_NATIVE_RESPONSE_INVALID');
+        size=frame.size;
+      }
+      throw fail('DAILY_CLIENT_STOPPING');
+    }catch(error){try{await checker.call('result_video_abort',{task_id});}catch{}throw error;}
+  }
+  async waitForAnswer(saved=null){
+    const task_id=this.job.task_id,started=saved? saved.started*1000:this.clock();
+    let binding=saved?.binding??null,checker=null,stable=0,last=null,pair=null,pairSince=0;
+    let interval=2000,lastRefresh=this.clock(),pendingRefresh=saved?.reader_phase==='REFRESHING';
+    const transient=new Set(['DAILY_PAGE_OPERATION_TIMEOUT','DAILY_VIDEO_RECHECK_OPERATION_TIMEOUT',
+      'DAILY_EXECUTOR_PAGE_PAUSED','DAILY_PAGE_DISPATCH_EXPIRED','DAILY_RESULT_NETWORK_UNAVAILABLE','DAILY_PAGE_LOADING']);
+    const makeChecker=reader=>this.resultCheck({chromeAPI:this.chrome,job:this.job,binding,originalTab:this.tab,
+      clock:this.clock,pause:this.pause,ping:()=>this.request('ping'),live:()=>this.running&&!this.stopping,
+      reader,refreshing:pendingRefresh,onCreated:reader=>this.request('wait_reader',{task_id,event:'created',reader})});
+    if(saved?.reader)checker=makeChecker(saved.reader);
+    while(this.running&&!this.stopping){
+      let result=null,state='GENERATING';
+      try{
+        if(checker){
+          if(!checker.reader.document_id){
+            const reader=await checker.loaded(false);
+            if(reader)await this.request('wait_reader',{task_id,event:'bind',reader});
+            else state='NETWORK';
+          }else if(pendingRefresh){
+            const reader=await checker.refresh(false);
+            if(reader){
+              await this.request('wait_reader',{task_id,event:'refreshed',reader});pendingRefresh=false;
+              lastRefresh=this.clock();
+            }else state='NETWORK';
+          }
+          if(checker.reader.document_id&&!pendingRefresh){
+            result=await checker.inspect();
+            if(result.read_only!==true)throw fail('DAILY_WAIT_RESULT_UNVERIFIED');
+            if(result.binding&&JSON.stringify(result.binding)!==JSON.stringify(binding)){
+              binding=(await this.request('wait_update',{task_id,state:'GENERATING',binding:result.binding})).binding;
+              checker.binding=binding;
+            }
+          }
+        }else result=await this.invoke('observe');
+        if(result?.ok===false)throw fail(safe(result));
+        if(result?.pending_reason==='network')state='NETWORK';
+      }catch(error){
+        if(!transient.has(safe(error)))throw error;
+        state='NETWORK';
+      }
+      if(result?.complete&&(checker||result.submitted)){
+        const value=JSON.stringify([result.chat_url??binding?.url,result.question_id??binding?.question_id,
+          result.answer_id??binding?.answer_id,result.answer,result.video,result.url]);
+        stable=value===last?stable+1:1;last=value;
+        if(stable>=3){
+          if(checker){await this.finishFromReader(checker,binding,result);return null;}
+          binding={url:result.chat_url,question_id:result.question_id,answer_id:result.answer_id};
+          await this.request('wait_update',{task_id,state:'GENERATING',binding});
+          return result;
+        }
+      }else {stable=0;last=null;}
+      if(!checker&&result?.submitted&&result.pending_reason!=='posted_files_unconfirmed'){
+        const candidate={url:result.chat_url,question_id:result.question_id,answer_id:result.pending_answer_id??null};
+        const key=JSON.stringify(candidate);
+        if(key!==pair){pair=key;pairSince=this.clock();}
+        if(this.clock()-pairSince>=10000){
+          binding=(await this.request('wait_update',{task_id,state:'GENERATING',binding:candidate})).binding;
+        }
+      }
+      await this.request('wait_update',{task_id,state:binding||state==='NETWORK'?state:'VERIFYING',binding});
+      this.code=state==='NETWORK'?'DAILY_RESULT_WAIT_NETWORK':binding?'DAILY_RESULT_GENERATING':'DAILY_RESULT_VERIFYING';
+      if(binding&&!checker&&this.clock()-started>=120000){
+        await this.request('wait_reader',{task_id,event:'create',reader:null});
+        checker=makeChecker(null);
+        const reader=await checker.open();
+        if(reader){
+          checker.reader=reader;
+          if((await this.request('wait_reader',{task_id,event:'bind',reader})).reader_phase!=='BOUND')throw fail('DAILY_NATIVE_RESPONSE_INVALID');
+        }
+        lastRefresh=this.clock();
+      }else if(checker?.reader.document_id&&!pendingRefresh&&!result?.complete&&state!=='NETWORK'&&this.clock()-lastRefresh>=120000){
+        await checker.prepareRefresh();
+        await this.request('wait_reader',{task_id,event:'refresh',reader:checker.reader});
+        pendingRefresh=true;
+        const reader=await checker.refresh(true);
+        if(reader){
+          await this.request('wait_reader',{task_id,event:'refreshed',reader});pendingRefresh=false;lastRefresh=this.clock();
+        }
+      }
+      await this.heartbeatPause(result?.complete?500:interval);
+      if(!result?.complete)interval=Math.min(30000,Math.ceil(interval*1.5));
+    }
+    throw fail('DAILY_CLIENT_STOPPING');
+  }
+  async resumeWaiting(dirty){
+    const wait=dirty.result_wait, original=wait.original;
+    const delivering=wait.state==='DELIVERING'&&isImage(wait.job)&&dirty.task_state==='SUCCEEDED';
+    if((dirty.task_state!=='RUNNING'&&!delivering)||dirty.task_id!==wait.job.task_id||!wait.binding
+      ||original.document_id!==dirty.document_id||original.tab_id!==dirty.tab_id)throw fail('DAILY_WAIT_BINDING_CHANGED');
+    const tab=await this.chrome.tabs.get(dirty.tab_id);
+    await assertDailyWindow(this.chrome,tab);
+    if(tab.url!==wait.binding.url||tab.pendingUrl)throw fail('DAILY_WAIT_ORIGINAL_UNVERIFIED');
+    const proof=await this.chrome.scripting.executeScript({target:{tabId:tab.id,documentIds:[dirty.document_id]},world:'ISOLATED',
+      func:()=>globalThis.__feishuPoeDailyPageV3?.ownership()??null});
+    if(proof.length!==1||proof[0].frameId!==0||proof[0].documentId!==dirty.document_id||proof[0].result?.task_id!==dirty.task_id)
+      throw fail('DAILY_WAIT_ORIGINAL_UNVERIFIED');
+    this.job=wait.job;this.tab=tab.id;this.documentId=dirty.document_id;this.running=true;this.windowExecution=true;
+    try{
+      if(delivering){
+        const checker=this.resultCheck({chromeAPI:this.chrome,job:this.job,binding:wait.binding,originalTab:this.tab,
+          reader:wait.reader,clock:this.clock,pause:this.pause,ping:()=>this.request('ping'),live:()=>this.running&&!this.stopping});
+        const result=await checker.inspect(),sameBinding=['url','question_id','answer_id'].every(k=>result.binding?.[k]===wait.binding[k]);
+        if(!result.complete||result.read_only!==true||!sameBinding||result.result_type!=='images'
+          ||result.images?.length!==wait.proof?.images?.length
+          ||!result.images.every((image,i)=>['source_url','width','height'].every(k=>image[k]===wait.proof.images[i][k])))
+          throw fail('DAILY_IMAGE_SOURCE_CHANGED');
+        await this.finishFromReader(checker,wait.binding,result,{recorded:true});return;
+      }
+      const answer=await this.waitForAnswer(wait);
+      if(answer)await this.deliverObserved(answer,original.submission_id);
+    }finally{this.windowExecution=false;}
+  }
+  async deliverObserved(answer,permit){
+    const context=()=>({task_id:this.job.task_id,tab_id:this.tab,document_id:this.documentId});
+    if(isVideo(this.job)){
+      if(answer.result_type!=='video'||answer.video?.mime!=='video/mp4')throw fail('DAILY_VIDEO_RESULT_UNVERIFIED');
+      const started=await this.request('video_begin',{...context(),permit,question_id:answer.question_id,
+        answer_id:answer.answer_id,declared_size:null});
+      if(!/^[0-9a-f]{32}$/.test(started.transfer_id??''))throw fail('DAILY_NATIVE_RESPONSE_INVALID');
+      this.generationRecorded=true;
+      if(!await this.deliverVideoLink(started.transfer_id,context))await this.receiveVideo(started.transfer_id,context);
+    }else if(isImage(this.job)){
+      if(answer.result_type!=='images'||!Array.isArray(answer.images)||!answer.images.length)throw fail('DAILY_IMAGE_RESULT_UNVERIFIED');
+      if((await this.request('images_complete',{...context(),permit,question_id:answer.question_id,
+        answer_id:answer.answer_id,images:answer.images})).complete!==true)throw fail('DAILY_NATIVE_RESPONSE_INVALID');
+    }else{
+      if(answer.result_type==='video')throw fail('DAILY_VIDEO_TASK_REQUIRED');
+      await this.request('complete',{...context(),permit,question_id:answer.question_id,answer_id:answer.answer_id,answer:answer.answer});
+    }
+    await this.waitFor('cleanup','cleaned',15000);
+    await this.request('cleaned',{...context(),tab_closed:false});
+    this.completed++;this.code='DAILY_READY';this.job=null;this.documentId=null;
+  }
   async step() {
-    if (!this.running||this.job||this.stopping) return;
+    if (!this.running||this.job||this.imageActive||this.stopping) return;
     if(this.headless){
       const pending=await this.request('peek');
       if(pending.headless_stop_requested===true){await this.quiesceHeadless();return;}
@@ -384,10 +621,14 @@ export class DailyNativeClient {
       if(!pending.work_pending)return;
       await this.checkHeadlessLogin();
     }
+    if(this.imageAvailable){
+      const {image_read}=await this.request('image_poll',{task_id:null,reader:null});
+      if(image_read){await receiveOriginalImage(this,image_read);return;}
+    }
     let tab=await this.ensureTab();
     const {job}=await this.request('poll',{tab_id:tab.id});
     if (!job) return;
-    this.job=job;this.documentId=null;
+    this.job=job;this.documentId=null;this.generationRecorded=false;
     if (!this.running||this.stopping) return;
     let pageBound=false,submissionPossible=false,generationRecorded=false;
     try {
@@ -447,7 +688,7 @@ export class DailyNativeClient {
       if (job.files.length) await this.invoke('set_files');
       await this.invoke('fill');
       await this.waitFor('ready','ready',120000);
-      if (isVideo(job)&&job.files.length) prepared=await this.waitFor('verify_parameters','verified');
+      if ((isVideo(job)||isImage(job))&&job.files.length) prepared=await this.waitFor('verify_parameters','verified');
       await this.request('prepared',{...context(),parameters:prepared.parameters??{}});
       let permit;
       const intentDeadline=this.clock()+60000;
@@ -462,37 +703,9 @@ export class DailyNativeClient {
         if (!permit) await this.pause(500);
       } while (!permit);
       await this.invoke('submit'); // exactly once, after durable intent ACK
-      let answer=null, stable=0, last=null;
-      const answerDeadline=this.clock()+600000;
-      while (this.clock()<answerDeadline) {
-        if (!this.running||this.stopping) throw fail('DAILY_CLIENT_STOPPING');
-        const observed=await this.invoke('observe');
-        if (!observed.ok) throw fail(safe(observed));
-        if (observed.complete&&observed.submitted) {
-          const value=JSON.stringify([observed.chat_url,observed.question_id,observed.answer_id,
-            observed.result_type,observed.video,observed.answer]);
-          stable=last===value?stable+1:1;last=value;
-          if (stable>=3) {answer=observed;break;}
-        } else {stable=0;last=null;}
-        await this.request('ping');await this.pause(500);
-      }
-      if (!answer) throw fail('DAILY_ANSWER_TIMEOUT');
-      await this.request('submitted',{...context(),permit,chat_url:answer.chat_url,question_id:answer.question_id});
-      if(isVideo(job)) {
-        if(answer.result_type!=='video'||answer.video?.mime!=='video/mp4')throw fail('DAILY_VIDEO_RESULT_UNVERIFIED');
-        // Persist the generated identity BEFORE the download can begin/fail.
-        const started=await this.request('video_begin',{...context(),permit,question_id:answer.question_id,
-          answer_id:answer.answer_id,declared_size:null});
-        if(!/^[0-9a-f]{32}$/.test(started.transfer_id??''))throw fail('DAILY_NATIVE_RESPONSE_INVALID');
-        generationRecorded=true;
-        if(!await this.deliverVideoLink(started.transfer_id,context))await this.receiveVideo(started.transfer_id,context);
-      } else {
-        if(answer.result_type==='video')throw fail('DAILY_VIDEO_TASK_REQUIRED');
-        await this.request('complete',{...context(),permit,question_id:answer.question_id,answer_id:answer.answer_id,answer:answer.answer});
-      }
-      await this.waitFor('cleanup','cleaned',15000);
-      await this.request('cleaned',{...context(),tab_closed:false});
-      this.completed++;this.code='DAILY_READY';this.job=null;this.documentId=null;
+      if((await this.request('wait_open',{...context(),permit})).waiting!==true)throw fail('DAILY_NATIVE_RESPONSE_INVALID');
+      const answer=await this.waitForAnswer();
+      if(answer)await this.deliverObserved(answer,permit);
     } catch (error) {
       const failureCode=safe(error);
       this.code=failureCode;
@@ -500,10 +713,10 @@ export class DailyNativeClient {
       if(isVideo(job)&&this.documentId) {
         try {await this.invoke('video_abort');downloadAborted=true;} catch {}
       }
-      if (this.port) {
+      if (this.port && !['DAILY_CLIENT_STOPPING','DAILY_NATIVE_TIMEOUT','DAILY_NATIVE_DISCONNECTED','DAILY_PAGE_OPERATION_TIMEOUT'].includes(failureCode)) {
         try {
           const result=await this.request('fail',{task_id:job.task_id,code:this.code});
-          const safeGeneratedCleanup=generationRecorded&&downloadAborted
+          const safeGeneratedCleanup=(generationRecorded||this.generationRecorded)&&downloadAborted
             &&['NEEDS_REVIEW','SUCCEEDED'].includes(result.state);
           if (pageBound&&(result.state==='FAILED'&&!submissionPossible||safeGeneratedCleanup)) {
             // Known generation plus a strictly verified empty bound page can
@@ -526,7 +739,7 @@ export class DailyNativeClient {
   }
   async stop() {
     this.stopping=true;
-    if (!this.job&&this.port) {try {await this.request('stop');}catch {}}
+    if (!this.job&&!this.imageActive&&this.port) {try {await this.request('stop');}catch {}}
     this.disconnect();this.code='DAILY_STOPPED';return this.status();
   }
 }

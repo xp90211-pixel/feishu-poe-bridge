@@ -72,6 +72,8 @@ class DailyExecution:
             job = self.bound(c,task_id,lease,{'PREPARED'})
             from .daily_video_results import is_video, require_generation_ready, needs_reference_capability, REFERENCE_CAPABILITY
             snapshot = json.loads(job['snapshot'])
+            from .daily_model_support import require_ready
+            require_ready(c, snapshot['model'], live=True, now=self.clock())
             if is_video(snapshot):
                 require_generation_ready(c, snapshot['model'], now=self.clock(), live=True)
                 if needs_reference_capability(snapshot['model'], snapshot['files']):
@@ -113,6 +115,8 @@ class DailyExecution:
             job = self.bound(c,task_id,lease,{'SUBMITTED'})
             from .daily_video_results import is_video
             require(not is_video(json.loads(job['snapshot'])), 'DAILY_VIDEO_FILE_RESULT_REQUIRED')
+            from .daily_model_support import is_image
+            require(not is_image(json.loads(job['snapshot'])), 'DAILY_IMAGE_RESULT_REQUIRED')
             require(job['document_id']==document_id and job['tab_id']==tab_id and job['submission_id']==permit
                     and job['question_id']==question_id,'DAILY_DOCUMENT_CHANGED')
             topic = self.store.topic(c,job['session_id'],job['scope'])
@@ -170,3 +174,5 @@ class DailyExecution:
             c.execute('UPDATE daily_executor SET clean=1,code=NULL WHERE id=1')
             from .daily_video_results import resume_after_page_cleanup
             resume_after_page_cleanup(self.store,c,task_id)
+            from .daily_image_results import resume_after_page_cleanup as resume_images
+            resume_images(self.store,c,task_id)

@@ -287,6 +287,8 @@ class DailyStore(Store):
         require(not has_bot_route(batch['question']), 'POE_BOT_MENTION_UNSUPPORTED')
         files = c.execute("SELECT * FROM daily_files WHERE batch_id=? AND state!='REMOVED' ORDER BY rowid",
                           (batch['id'],)).fetchall()
+        from .daily_model_support import require_ready, is_image
+        require_ready(c, json.loads(topic['model']))
         if json.loads(topic['model']).get('id') == 'Gemini-Omni-1.1-Flash':
             from .daily_video_results import require_generation_ready, require_video_inputs
             require_video_inputs(json.loads(topic['model']), json.loads(topic['parameters']), list(files))
@@ -303,6 +305,9 @@ class DailyStore(Store):
                 'session_id':topic['id'], 'model':json.loads(topic['model']), 'parameters':json.loads(topic['parameters']),
                 'question':batch['question'], 'source_message_id':batch['source_message_id'], 'batch_id':batch['id'],
                 'files':[{'id':f['id'], 'name':f['name'], 'size':f['size'], 'mime':f['mime'], 'local_ref':f['local_ref']} for f in files]}
+        if is_image(snap):
+            from .daily_image_results import batch_delivery
+            snap['image_delivery'] = batch_delivery(batch)
         c.execute("INSERT INTO tasks(id,scope,state,snapshot,created) VALUES(?,?,'QUEUED',?,?)",
                   (tid, topic['scope'], encoded(snap), time.time()))
         c.execute("INSERT INTO daily_jobs(task_id,session_id,batch_id,phase) VALUES(?,?,?,'QUEUED')", (tid, topic['id'], batch['id']))
@@ -311,8 +316,11 @@ class DailyStore(Store):
         return tid
 
     @staticmethod
-    def next_eligible(c, *, allow_video=True, allow_video_references=True):
+    def next_eligible(c, *, allow_video=True, allow_video_references=True, allow_new_models=True, allow_images=True):
         """Read-only queue eligibility shared by claim and the browser wake worker."""
+        if c.execute("SELECT 1 FROM meta WHERE key='daily_image_browser_schema' AND value='1'").fetchone():
+            if c.execute("SELECT 1 FROM daily_image_reads WHERE state NOT IN ('CLOSED','WAIT_RETRY')").fetchone():
+                return None
         if c.execute("SELECT 1 FROM tasks WHERE state='RUNNING'").fetchone():
             return None
         return c.execute("SELECT t.* FROM tasks t JOIN daily_jobs j ON j.task_id=t.id "
@@ -321,14 +329,16 @@ class DailyStore(Store):
                 "WHERE earlier.session_id=j.session_id AND (et.state IN ('RUNNING','NEEDS_REVIEW') "
                 "OR (et.state='QUEUED' AND et.rowid<t.rowid))) "
                 "AND NOT EXISTS(SELECT 1 FROM daily_outbox d JOIN outbox o ON o.id=d.id "
-                "WHERE d.session_id=j.session_id AND (d.msg_type='file' AND d.purpose='answer' OR d.purpose='video_link') AND o.state!='SENT') "
+                "WHERE d.session_id=j.session_id AND (d.msg_type='file' AND d.purpose='answer' OR d.purpose IN ('video_link','image_link','image_file')) AND o.state!='SENT') "
+                "AND (? OR json_extract(t.snapshot,'$.model.id') NOT IN ('Grok-4.7','GPT-6-Astra','Claude-Opus-5.5','GPT-Image-2.5-Sunburst')) "
+                "AND (? OR json_extract(t.snapshot,'$.model.id')!='GPT-Image-2.5-Sunburst') "
                 "AND (? OR json_extract(t.snapshot,'$.model.id')!='Gemini-Omni-1.1-Flash') "
                 "AND (? OR json_extract(t.snapshot,'$.model.id')!='Gemini-Omni-1.1-Flash' "
                 "OR (json_extract(t.snapshot,'$.model.profile')!='omni-video-v2' "
                 "AND json_array_length(t.snapshot,'$.files')=0)) "
-                'ORDER BY t.rowid LIMIT 1', (int(allow_video), int(allow_video_references))).fetchone()
+                'ORDER BY t.rowid LIMIT 1', (int(allow_new_models), int(allow_images), int(allow_video), int(allow_video_references))).fetchone()
 
-    def claim(self, seconds=300, validator=None, *, allow_video=True, allow_video_references=True):
+    def claim(self, seconds=300, validator=None, *, allow_video=True, allow_video_references=True, allow_new_models=True, allow_images=True):
         require(type(seconds) is int and 30 <= seconds <= 7200, 'DAILY_LEASE_INVALID')
         now = time.time()
         with self.transaction() as c:
@@ -338,7 +348,8 @@ class DailyStore(Store):
             # proof that the previous page is clean; recovery runs under that lock.
             if c.execute("SELECT 1 FROM tasks WHERE state='RUNNING'").fetchone():
                 return None
-            row = self.next_eligible(c, allow_video=allow_video, allow_video_references=allow_video_references)
+            row = self.next_eligible(c, allow_video=allow_video, allow_video_references=allow_video_references,
+                                     allow_new_models=allow_new_models,allow_images=allow_images)
             if row is None:
                 return None
             lease = uuid.uuid4().hex
@@ -393,6 +404,10 @@ class DailyStore(Store):
                 from .daily_video_results import resume_confirmed_delivery
                 resume_confirmed_delivery(c,topic,item['id'])
                 topic=self.topic(c,topic['id'],topic['scope'])
+            if item['purpose'] in ('image_link','image_file'):
+                from .daily_image_results import resume_confirmed_delivery
+                resume_confirmed_delivery(c,topic,item['id'])
+                topic=self.topic(c,topic['id'],topic['scope'])
             if item['purpose'].startswith('update_card:'):
                 require(receipt.message_id == item['reply_to'],'FEISHU_CARD_UPDATE_TARGET_CHANGED')
                 if on_card:on_card(c,topic,item,receipt)
@@ -410,7 +425,7 @@ class DailyStore(Store):
                     c.execute('UPDATE daily_sessions SET anchor_id=?,root_id=? WHERE id=?',
                               (receipt.message_id, receipt.message_id, topic['id']))
                 if on_card:on_card(c,self.topic(c,topic['id'],topic['scope']),item,receipt)
-            elif on_notice and item['purpose'] in ('answer','video_link','execution_error','notice'):
+            elif on_notice and item['purpose'] in ('answer','video_link','image_link','image_file','execution_error','notice'):
                 # The receipt and its current status card commit together.
                 # A restart cannot leave a delivered answer permanently queued
                 # in the card or replay the answer to repair its display.
@@ -421,6 +436,9 @@ class DailyStore(Store):
         with self.transaction() as c:
             for row in c.execute("SELECT t.id,t.scope,j.phase,j.session_id FROM tasks t JOIN daily_jobs j ON j.task_id=t.id "
                                  "WHERE t.state='RUNNING'").fetchall():
+                from .daily_answer_wait import suspend
+                if suspend(c,row['id'],'PAUSED_CONNECTION',time.time()):
+                    continue
                 if row['phase'] in ('INTENT', 'SUBMITTED', 'GENERATED'):
                     c.execute("UPDATE tasks SET state='NEEDS_REVIEW' WHERE id=?", (row['id'],))
                     c.execute("UPDATE daily_sessions SET state='REVIEW' WHERE id=?", (row['session_id'],))
@@ -447,6 +465,10 @@ class DailyStore(Store):
             for row in c.execute("SELECT d.id FROM daily_outbox d JOIN outbox o ON o.id=d.id "
                                  "WHERE (d.msg_type='file' AND d.purpose='answer' OR d.purpose='video_link') AND o.state='UNKNOWN'").fetchall():
                 mark_delivery_uncertain(c,row['id'])
+            from .daily_image_results import mark_delivery_uncertain as mark_image_uncertain
+            for row in c.execute("SELECT d.id FROM daily_outbox d JOIN outbox o ON o.id=d.id "
+                                 "WHERE d.purpose IN ('image_link','image_file') AND o.state='UNKNOWN'").fetchall():
+                mark_image_uncertain(c,row['id'])
 
     def delivery_failed(self, item, code):
         require(isinstance(code,str) and re.fullmatch(r'[A-Z][A-Z0-9_]{0,95}',code), 'DAILY_ERROR_CODE_INVALID')
@@ -455,6 +477,9 @@ class DailyStore(Store):
                       'AND id IN (SELECT id FROM daily_outbox)', (code,item['id']))
             if item.get('msg_type')=='file' and item.get('purpose')=='answer' or item.get('purpose')=='video_link':
                 from .daily_video_results import mark_delivery_uncertain
+                mark_delivery_uncertain(c,item['id'])
+            if item.get('purpose') in ('image_link','image_file'):
+                from .daily_image_results import mark_delivery_uncertain
                 mark_delivery_uncertain(c,item['id'])
 
     def cancel(self, scope, task_id):

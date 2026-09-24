@@ -12,6 +12,9 @@ from .daily_files import restore_batch
 from .daily_store import DailyStore, encoded, require
 from .daily_status import stop_requested
 from .daily_video_results import DailyVideoResults, CAPABILITY, REFERENCE_CAPABILITY, is_video
+from .daily_image_results import DailyImageResults
+from .daily_image_browser import BrowserImageReads, CAPABILITY as IMAGE_BROWSER_CAPABILITY
+from .daily_model_support import CAPABILITY as MODELS_CAPABILITY, is_image
 from .daily_video_recovery import CAPABILITY as RECOVERY_CAPABILITY, scheduled, begin_read, fail_read
 from .domain import BridgeError
 from .lock import ProcessLock
@@ -25,6 +28,10 @@ class DailyNativeHost:
         self.store=DailyStore(self.root/'.local/state.sqlite3')
         self.execution=DailyExecution(self.store,clock=clock)
         self.video_results=DailyVideoResults(self.store,clock=clock)
+        self.image_results=DailyImageResults(self.store,clock=clock)
+        self.image_reads=BrowserImageReads(self.image_results,clock=clock)
+        self.image_capability=None
+        self.image_transfer=None
         self.clock=clock
         self.lock=ProcessLock(self.root/'.local/browser-executor.lock')
         self.owned=False
@@ -40,6 +47,8 @@ class DailyNativeHost:
         self.recovery = False
         self.link_capability = None
         self.link_recovery = False
+        self.wait_capability = None
+        self.models_capability = None
         if headless_gate is None:
             from .daily_headless_lifecycle import native_gate
             headless_gate = native_gate(self.root, clock=clock)
@@ -54,6 +63,10 @@ class DailyNativeHost:
                'reference_capability':self.reference_capability if self.video_results.enabled else None,
                'link_capability':self.link_capability if self.video_results.enabled else None,
                'gateway_run_id':self.run_id,'poe_page_state':'CHECKED_PER_TASK_ONLY'}
+        value['models_capability'] = self.models_capability if self.image_results.enabled else None
+        value['image_capability'] = self.image_capability if self.image_reads.enabled else None
+        if self.wait_capability:
+            value.update(wait_capability=self.wait_capability, result_wait_available=self.seq>1)
         with self.store.transaction() as c:
             c.execute("INSERT OR REPLACE INTO runtime_health VALUES('daily_native',?)",(encoded(value),))
         self.last_report=now
@@ -107,7 +120,15 @@ class DailyNativeHost:
                   and job['lease'] is None and job['lease_until'] is None
                   and job['job_document_id'] is None and job['job_tab_id'] is None
                   and matches(DOCUMENT,row['document_id']) and type(row['tab_id']) is int)
-        result = {**row,'task_state':job['state'],'requeued_before_intent':requeued,'job':self._request(dict(job))}
+        result = {**row,'task_state':job['state'],'requeued_before_intent':requeued}
+        if self.wait_capability:
+            from .daily_answer_wait import resumable, read
+            with closing(self.store.connect()) as c:
+                if resumable(c, row['task_id']):
+                    result['result_wait'] = read(c, row['task_id'])
+                    result['job'] = result['result_wait']['job']
+        if 'job' not in result:
+            result['job'] = self._request(dict(job))
         if self.recovery_capability == RECOVERY_CAPABILITY and self.video_results.enabled:
             with closing(self.store.connect()) as c:
                 found = scheduled(self.store, c, row['task_id'])
@@ -123,10 +144,27 @@ class DailyNativeHost:
     def respond(self,obj):
         require(not self.closed and type(obj) is dict,'DAILY_NATIVE_CLOSED')
         extras={'hello':set(),'poll':{'tab_id'},'bind':{'task_id','document_id','tab_id','url'},
+                'image_poll':{'task_id','reader'},'image_reader':{'transfer_id','event','reader'},
+                'image_begin':{'transfer_id','reader','image','mime','declared_size'},
+                'image_link':{'transfer_id','reader','proof'},
+                'image_chunk':{'transfer_id','reader','offset','data'},
+                'image_end':{'transfer_id','reader','size'},'image_fail':{'transfer_id','code'},
+                'image_defer':{'transfer_id','code'},
+                'image_closing':{'transfer_id','reader'},
+                'image_release':{'transfer_id','reader','closed'},
+                'wait_open':{'task_id','document_id','tab_id','permit'},
+                'wait_update':{'task_id','state','binding'},
+                'wait_reader':{'task_id','event','reader'},
+                'wait_complete':{'task_id','reader','proof'},
+                'wait_delivery':{'task_id'},'wait_release':{'task_id'},
+                'wait_video_begin':{'task_id','reader','proof'},
+                'wait_video_chunk':{'task_id','reader','transfer_id','offset','data'},
+                'wait_video_end':{'task_id','reader','transfer_id','size'},
                 'frame':{'task_id'},'prepared':{'task_id','document_id','tab_id','parameters'},
                 'intent':{'task_id','document_id','tab_id'},
                 'submitted':{'task_id','document_id','tab_id','permit','chat_url','question_id'},
                 'complete':{'task_id','document_id','tab_id','permit','question_id','answer_id','answer'},
+                'images_complete':{'task_id','document_id','tab_id','permit','question_id','answer_id','images'},
                 'video_begin':{'task_id','document_id','tab_id','permit','question_id','answer_id','declared_size'},
                 'video_recover':{'task_id','document_id','tab_id','transfer_id'},
                 'video_link_recover':{'task_id','document_id','tab_id','transfer_id'},
@@ -139,6 +177,19 @@ class DailyNativeHost:
         action=obj.get('action')
         require(type(action) is str and action in extras,'DAILY_NATIVE_ACTION_INVALID')
         expected={'v','action','seq','session'}|extras[action]
+        if action=='hello' and 'image_capability' in obj:
+            expected.add('image_capability')
+            # Keep the previous worker available for ordinary text service
+            # during an upgrade; only the current capability may handle images.
+            require(obj['image_capability'] in (IMAGE_BROWSER_CAPABILITY,'daily-image-browser-v1','daily-image-browser-v2'),
+                    'DAILY_IMAGE_CAPABILITY_UNSUPPORTED')
+        if action=='hello' and 'models_capability' in obj:
+            expected.add('models_capability')
+            require(obj['models_capability']==MODELS_CAPABILITY,'DAILY_MODEL_CAPABILITY_UNSUPPORTED')
+        if action=='hello' and 'wait_capability' in obj:
+            from .daily_answer_wait import CAPABILITY as WAIT_CAPABILITY
+            expected.add('wait_capability')
+            require(obj['wait_capability']==WAIT_CAPABILITY,'DAILY_WAIT_CAPABILITY_UNSUPPORTED')
         if action=='hello' and 'headless_capability' in obj:
             from .daily_headless import CAPABILITY as HEADLESS_CAPABILITY
             expected.add('headless_capability')
@@ -170,12 +221,35 @@ class DailyNativeHost:
             self.reference_capability=obj.get('reference_capability')
             self.recovery_capability=obj.get('recovery_capability')
             self.link_capability=obj.get('link_capability')
+            self.wait_capability=obj.get('wait_capability')
+            self.models_capability=obj.get('models_capability')
+            self.image_capability=obj.get('image_capability')
             self.lock.__enter__();self.owned=True
             self.run_id=value['run_id'];self.session=uuid.uuid4().hex
             # The lock proves the preceding Native process has ended. It does
             # not prove its browser page is clean; dirty() remains mandatory.
             self.store.recover_execution()
             reply={'session':self.session,'run_id':self.run_id,'dirty':self.dirty()}
+            reply['image_browser_available']=bool(self.image_reads.enabled and self.image_capability==IMAGE_BROWSER_CAPABILITY
+                                                  and value.get('image_capability')==IMAGE_BROWSER_CAPABILITY)
+            if reply['image_browser_available']:
+                with closing(self.store.connect()) as c: active_image=self.image_reads.active(c)
+                if active_image:
+                    # A disconnected read is never an uncertain upload. Keep
+                    # its exact reader until read-only cleanup is confirmed.
+                    self.image_transfer=active_image['transfer_id']
+                    self.image_reads.defer(self.image_transfer,'DAILY_IMAGE_READ_INTERRUPTED')
+                    with closing(self.store.connect()) as c:
+                        reply['image_read']=self.image_reads.offer(c,self.image_reads.active(c))
+            if self.models_capability:
+                reply['models_capability'] = MODELS_CAPABILITY if self.image_results.enabled and value.get('models_capability')==MODELS_CAPABILITY else None
+            if self.wait_capability:
+                reply['result_wait_available']=True
+                if reply['dirty'] and reply['dirty'].get('result_wait'):
+                    from .daily_answer_wait import resume
+                    reply['dirty']['result_wait']=resume(self.store,reply['dirty']['task_id'],self.clock())
+                    self.job=dict(self.store.task(reply['dirty']['task_id']))
+                    self.job['snapshot']=json.loads(self.job['snapshot'])
             if self.headless_gate:
                 with self.store.transaction() as c:self.headless_gate.connected(c)
                 reply['headless_required']=True
@@ -194,22 +268,78 @@ class DailyNativeHost:
         else:
             require(self.owned and obj['session']==self.session,'DAILY_NATIVE_SESSION_CHANGED')
             health=self.health()
+            if self.image_transfer:
+                require(action.startswith('image_') and action!='image_poll' or action=='ping', 'DAILY_IMAGE_READ_ONLY')
+            if self.job and self.wait_capability:
+                from .daily_answer_wait import renew, read
+                renew(self.store,self.job['id'],self.job['lease'],self.clock())
+                with closing(self.store.connect()) as c: waiting=read(c,self.job['id'])
+                if waiting:
+                    require(action not in ('bind','frame','prepared','intent','poll'), 'DAILY_WAIT_READ_ONLY')
+                    if waiting['reader_phase'] != 'NONE':
+                        require(action in ('ping','fail') or action.startswith(('wait_','image_')), 'DAILY_WAIT_READ_ONLY')
             if self.recovery:
                 require(action in ('video_chunk','video_end','fail','cleaned','ping'), 'DAILY_VIDEO_RECOVERY_READ_ONLY')
             if self.link_recovery:
                 require(action in ('video_link','fail','cleaned','ping'),'DAILY_VIDEO_LINK_READ_ONLY')
-            if action in ('peek','login_begin','login_report','headless_shutdown','headless_quiesce'):
+            if action.startswith('image_'):
+                require(self.image_capability==IMAGE_BROWSER_CAPABILITY and self.image_reads.enabled
+                        and health.get('image_capability')==IMAGE_BROWSER_CAPABILITY, 'DAILY_IMAGE_CAPABILITY_UNSUPPORTED')
+                if action=='image_poll':
+                    with self.store.transaction() as c:
+                        if self.job:
+                            from .daily_answer_wait import read as read_wait
+                            waiting=read_wait(c,self.job['id'])
+                            require(obj['task_id']==self.job['id'] and waiting and waiting['reader']==obj['reader']
+                                    and c.execute('SELECT state FROM tasks WHERE id=?',(self.job['id'],)).fetchone()[0]=='SUCCEEDED',
+                                    'DAILY_IMAGE_READER_CHANGED')
+                        else:
+                            require(obj['task_id'] is None and obj['reader'] is None and self.dirty() is None,
+                                    'DAILY_EXECUTOR_CLEANUP_REQUIRED')
+                            if self.image_reads.pending(c) and self.headless_gate:
+                                self.headless_gate.claim(c,self.store,allow_video=False,allow_video_references=False)
+                        offer=self.image_reads.claim(c,task=obj['task_id'],reader=obj['reader'])
+                    if offer:self.image_transfer=offer['transfer_id']
+                    reply={'image_read':offer}
+                else:
+                    require(self.image_transfer==obj['transfer_id'],'DAILY_IMAGE_TRANSFER_CHANGED')
+                    if action=='image_reader':
+                        self.image_reads.bind_reader(self.image_transfer,obj['event'],obj['reader']);reply={'bound':True}
+                    elif action=='image_begin':
+                        self.image_reads.begin(self.image_transfer,obj['reader'],obj['image'],obj['mime'],obj['declared_size']);reply={'started':True}
+                    elif action=='image_link':
+                        reply=self.image_reads.link(self.image_transfer,obj['reader'],obj['proof'])
+                    elif action=='image_chunk':
+                        reply={'received_bytes':self.image_reads.append(self.image_transfer,obj['reader'],obj['offset'],obj['data'])}
+                    elif action=='image_end':
+                        self.image_reads.finish(self.image_transfer,obj['reader'],obj['size']);reply={'complete':True}
+                    elif action=='image_fail':
+                        self.image_reads.fail(self.image_transfer,obj['code']);reply={'failed':True}
+                    elif action=='image_defer':
+                        self.image_reads.defer(self.image_transfer,obj['code']);reply={'deferred':True}
+                    elif action=='image_closing':
+                        self.image_reads.closing(self.image_transfer,obj['reader']);reply={'closing':True}
+                    else:
+                        self.image_reads.release(self.image_transfer,obj['reader'],closed=obj['closed'])
+                        self.image_transfer=None;reply={'released':True}
+            elif action in ('peek','login_begin','login_report','headless_shutdown','headless_quiesce'):
                 require(self.headless_gate is not None,'DAILY_HEADLESS_CAPABILITY_REQUIRED')
                 require(self.job is None and self.dirty() is None,'DAILY_EXECUTOR_CLEANUP_REQUIRED')
                 with self.store.transaction() as c:
+                    require(self.image_reads.active(c) is None,'DAILY_IMAGE_CLEANUP_REQUIRED')
                     if action=='peek':
                         row=self.store.next_eligible(c,
+                            allow_images=not self.image_reads.enabled or self.image_capability==IMAGE_BROWSER_CAPABILITY
+                                and health.get('image_capability')==IMAGE_BROWSER_CAPABILITY,
+                            allow_new_models=self.models_capability==MODELS_CAPABILITY and self.image_results.enabled
+                                and health.get('models_capability')==MODELS_CAPABILITY,
                             allow_video=self.video_capability==CAPABILITY and self.video_results.enabled
                                 and health.get('video_capability')==CAPABILITY,
                             allow_video_references=self.reference_capability==REFERENCE_CAPABILITY
                                 and health.get('reference_capability')==REFERENCE_CAPABILITY)
                         from .daily_headless import stop_requested as headless_stop
-                        reply={'work_pending':bool(row and health.get('connected') and health.get('poe_send_enabled')),
+                        image_pending=self.image_reads.pending(c) if self.image_capability==IMAGE_BROWSER_CAPABILITY else None
+                        reply={'work_pending':bool((row or image_pending) and health.get('connected') and health.get('poe_send_enabled')),
                                'headless_stop_requested':headless_stop(c,self.headless_gate.config,self.headless_gate.context)}
                     elif action=='login_begin':reply={'check_id':self.headless_gate.begin(c)}
                     elif action=='login_report':reply=self.headless_gate.finish(c,obj['check_id'],obj['report'])
@@ -237,6 +367,8 @@ class DailyNativeHost:
                 reply={'transfer_id':transfer,'read_only':True}
             elif action=='poll':
                 require(self.job is None and self.dirty() is None,'DAILY_EXECUTOR_CLEANUP_REQUIRED')
+                with closing(self.store.connect()) as c:
+                    require(self.image_reads.active(c) is None,'DAILY_IMAGE_CLEANUP_REQUIRED')
                 tab=obj['tab_id']
                 require(type(tab) is int and 0<tab<2147483648,'DAILY_TAB_INVALID')
                 allow_video=self.video_capability==CAPABILITY and self.video_results.enabled and health.get('video_capability')==CAPABILITY
@@ -246,6 +378,10 @@ class DailyNativeHost:
                     if self.headless_gate:
                         self.headless_gate.claim(c,self.store,allow_video=allow_video,allow_video_references=allow_references)
                 self.job=self.store.claim(seconds=1800,validator=validate_claim,
+                    allow_images=not self.image_reads.enabled or self.image_capability==IMAGE_BROWSER_CAPABILITY
+                        and health.get('image_capability')==IMAGE_BROWSER_CAPABILITY,
+                    allow_new_models=self.models_capability==MODELS_CAPABILITY and self.image_results.enabled
+                        and health.get('models_capability')==MODELS_CAPABILITY,
                     allow_video=allow_video,allow_video_references=allow_references) \
                     if health.get('connected') and health.get('poe_send_enabled') else None
                 self.transfer_finished=False
@@ -256,8 +392,13 @@ class DailyNativeHost:
                                   (self.job['id'],tab))
                 reply={'job':self._request(self.job) if self.job else None}
             elif action=='cleaned':
+                from .daily_answer_wait import read as read_wait, cleaned
+                with closing(self.store.connect()) as c:
+                    record=read_wait(c,obj['task_id'])
+                    require(record is None or record['reader_phase']=='NONE','DAILY_WAIT_READ_ONLY')
                 self.execution.cleaned(obj['task_id'],tab_id=obj['tab_id'],document_id=obj['document_id'],
                                        tab_closed=obj['tab_closed'])
+                cleaned(self.store,obj['task_id'],self.clock())
                 self.job=None
                 self.recovery=False
                 self.link_recovery=False
@@ -275,7 +416,45 @@ class DailyNativeHost:
             else:
                 require(self.job is not None and self.job['id']==obj['task_id'],'DAILY_NATIVE_TASK_CHANGED')
                 task,lease=self.job['id'],self.job['lease']
-                if action=='bind':
+                if action.startswith('wait_'):
+                    from . import daily_answer_wait as waiting
+                    require(self.wait_capability==waiting.CAPABILITY,'DAILY_WAIT_CAPABILITY_UNSUPPORTED')
+                    if action=='wait_open':
+                        value=waiting.start(self.store,task,lease,obj['document_id'],obj['tab_id'],obj['permit'],
+                                            self._request(self.job),self.clock())
+                        reply={'waiting':True}
+                    elif action=='wait_update':
+                        value=waiting.update(self.store,task,lease,obj['state'],obj['binding'],self.clock())
+                        reply={'waiting':True,'binding':value['binding']}
+                    elif action=='wait_reader':
+                        value=waiting.reader_event(self.store,task,lease,obj['event'],obj['reader'],self.clock())
+                        reply={'reader_phase':value['reader_phase']}
+                    elif action=='wait_complete':
+                        if is_image(self.job['snapshot']):
+                            require(self.models_capability==MODELS_CAPABILITY and self.image_results.enabled,'DAILY_MODEL_CAPABILITY_NOT_READY')
+                        waiting.finish(self.store,task,lease,obj['reader'],obj['proof'],self.clock());reply={'complete':True}
+                    elif action.startswith('wait_video_'):
+                        require(self.video_capability==CAPABILITY and self.video_results.enabled,'DAILY_VIDEO_CAPABILITY_NOT_READY')
+                        job,value=waiting.video_context(self.store,task,lease,obj['reader'],
+                            starting=action=='wait_video_begin',proof=obj.get('proof'))
+                        fields=(task,lease,job['document_id'],job['tab_id'])
+                        if action=='wait_video_begin':
+                            transfer=self.video_results.begin(*fields,job['submission_id'],value['binding']['question_id'],
+                                value['binding']['answer_id'],None)
+                            waiting.video_started(self.store,task,lease,transfer);reply={'transfer_id':transfer}
+                        elif action=='wait_video_chunk':
+                            size=self.video_results.append(*fields,obj['transfer_id'],obj['offset'],obj['data'])
+                            reply={'received_bytes':size}
+                        else:
+                            mid=self.video_results.finish(*fields,obj['transfer_id'],obj['size'])
+                            waiting.video_staged(self.store,task,lease,mid);reply={'complete':True}
+                    elif action=='wait_delivery':reply={'delivery_state':waiting.delivery(self.store,task,lease)}
+                    else:
+                        waiting.release(self.store,task,lease,self.clock())
+                        self.job=None
+                        if self.stream:self.stream.cancel();self.stream=None
+                        reply={'released':True,'page_cleanup_verified':False}
+                elif action=='bind':
                     self.execution.bind_page(task,lease,obj['document_id'],obj['tab_id'],obj['url'])
                     snap=self.job['snapshot']
                     if snap['files']:
@@ -314,11 +493,19 @@ class DailyNativeHost:
                 elif action=='video_begin':
                     transfer=self.video_results.begin(task,lease,obj['document_id'],obj['tab_id'],obj['permit'],
                         obj['question_id'],obj['answer_id'],obj['declared_size'])
+                    if self.wait_capability:
+                        from .daily_answer_wait import video_started
+                        video_started(self.store,task,lease,transfer)
                     reply={'transfer_id':transfer}
                 elif action=='video_chunk':
                     size=self.video_results.append(task,lease,obj['document_id'],obj['tab_id'],obj['transfer_id'],
                                                    obj['offset'],obj['data'])
                     reply={'received_bytes':size}
+                elif action=='images_complete':
+                    require(self.models_capability==MODELS_CAPABILITY and self.image_results.enabled,'DAILY_MODEL_CAPABILITY_NOT_READY')
+                    self.image_results.complete(task,lease,obj['document_id'],obj['tab_id'],obj['permit'],
+                                                obj['question_id'],obj['answer_id'],obj['images'])
+                    reply={'complete':True,'result_type':'images'}
                 elif action=='video_end':
                     self.video_results.finish(task,lease,obj['document_id'],obj['tab_id'],obj['transfer_id'],obj['size'])
                     reply={'complete':True}
@@ -353,6 +540,8 @@ class DailyNativeHost:
         self.closed=True
         try:
             if self.stream:self.stream.cancel();self.stream=None
+            if self.image_transfer:
+                self.image_reads.defer(self.image_transfer,'DAILY_IMAGE_READ_INTERRUPTED')
             if self.job:
                 row=self.store.task(self.job['id'])
                 if self.link_recovery:
@@ -361,7 +550,11 @@ class DailyNativeHost:
                 elif self.recovery:
                     fail_read(self.store,self.job['id'],'DAILY_NATIVE_INTERRUPTED')
                 elif row and row['state']=='RUNNING':
-                    self.execution.fail(self.job['id'],self.job['lease'],'DAILY_NATIVE_INTERRUPTED')
+                    from .daily_answer_wait import suspend
+                    with self.store.transaction() as c:
+                        paused=suspend(c,self.job['id'],'PAUSED_SERVICE' if stop_requested(c,self.run_id)
+                                       else 'PAUSED_CONNECTION',self.clock()) if self.wait_capability else False
+                    if not paused:self.execution.fail(self.job['id'],self.job['lease'],'DAILY_NATIVE_INTERRUPTED')
         finally:
             if self.owned:
                 try:

@@ -21,6 +21,18 @@ PARAMETER_PROFILES = {
         'web_search': [False, True], 'reasoning_effort': ['low', 'medium', 'high', 'xhigh']}),
     'muse-v1': ('muse-spark-1-1', {
         'web_search': [False, True], 'reasoning_effort': ['low', 'medium', 'high']}),
+    # Exact native control sets observed on these three pages, 2026-09-23.
+    # Distinct profiles preserve every existing topic's frozen model contract.
+    'grok-47-v1': ('Grok-4.7', {
+        'web_search': [False, True], 'reasoning_effort': ['low', 'medium', 'high', 'xhigh']}),
+    'astra-v1': ('GPT-6-Astra', {
+        'web_search': [False, True], 'reasoning_effort': ['low', 'medium', 'high', 'xhigh', 'max']}),
+    'claude-opus-v1': ('Claude-Opus-5.5', {
+        'web_search': [False, True], 'reasoning_effort': ['low', 'medium', 'high', 'xhigh', 'max'],
+        'show_reasoning': [False, True]}),
+    'sunburst-image-v1': ('GPT-Image-2.5-Sunburst', {
+        'aspect_ratio': ['auto', '1024x1024', '1536x1024', '1024x1536'],
+        'quality': ['auto', 'low', 'medium', 'high', 'xhigh', 'max']}),
     # Observed controls for the versioned video adapter. Generation also needs
     # the output migration and a matching live gateway/Native capability.
     'omni-video-v1': ('Gemini-Omni-1.1-Flash', {

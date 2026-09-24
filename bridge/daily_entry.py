@@ -59,11 +59,14 @@ def main(argv=None):
     sub.add_parser('initialize',help='Create an empty local database only when none exists; no service or network')
     sub.add_parser('migrate')
     sub.add_parser('migrate-video',help='Idle-only video output migration with a verified backup')
+    sub.add_parser('migrate-images',help='Idle-only generated-image output migration with a verified backup')
+    sub.add_parser('migrate-image-browser',help='Idle-only original image browser transport migration with backup')
     run=sub.add_parser('run')
     run.add_argument('--non-interactive',action='store_true',help='Require an existing local credential')
     stop=sub.add_parser('stop',help='Gracefully stop the current idle daily service')
     stop.add_argument('--wait',type=int,default=15)
     stop.add_argument('--review-task-id',help='Keep one verified generated-video review document untouched while stopping')
+    stop.add_argument('--lost-document-task-id',help='Stop for an audited lost dedicated video document; preserve its review state')
     sub.add_parser('status')
     sub.add_parser('background',help='Detached current-user listener; safe to invoke repeatedly')
     autostart=sub.add_parser('autostart',help='Current-user Windows login and on-demand Chrome')
@@ -90,6 +93,23 @@ def main(argv=None):
     link.add_argument('--task-id',required=True)
     link.add_argument('--apply',action='store_true',help='Back up and schedule one HEAD check and original-thread link delivery')
     link.add_argument('--after-input-preflight-failure',action='store_true',help='One explicit re-preparation after the recorded pre-HEAD metadata error; preserve the old failure')
+    lost=review_actions.add_parser('release-lost-video-document',help='Release an absent dedicated document after audited original-link delivery; never resend')
+    lost.add_argument('--task-id',required=True)
+    lost.add_argument('--apply',action='store_true',help='Back up, preserve the failed task, and permit one dedicated browser restart')
+    image=review_actions.add_parser('read-image-original',help='Schedule an audited browser read after a known pre-send image source denial')
+    image.add_argument('--task-id',required=True)
+    image.add_argument('--position',type=int,required=True)
+    image.add_argument('--source-url',required=True)
+    image.add_argument('--question-id',required=True)
+    image.add_argument('--answer-id',required=True)
+    image.add_argument('--apply',action='store_true',help='Back up and schedule once; do not rewrite the old failed link')
+    image_reader=review_actions.add_parser('recover-image-reader',help='One audited successor after a known unread failure and confirmed page close')
+    image_reader.add_argument('--outbox-id',required=True)
+    image_reader.add_argument('--apply',action='store_true',help='Require the current image worker, back up and create one new read; preserve every failed row')
+    image_close=review_actions.add_parser('resume-image-close',help='Audit a verified unsent link after its exact reader was observed closed')
+    image_close.add_argument('--outbox-id',required=True)
+    image_close.add_argument('--observation',type=Path,required=True)
+    image_close.add_argument('--apply',action='store_true',help='Release the same stored link; no new read, delivery, or generation')
     args=parser.parse_args(argv)
     root=Path(__file__).resolve().parents[1]
     try:
@@ -120,6 +140,16 @@ def main(argv=None):
             from .daily_video_results import migrate_video_results
             backup=migrate_video_results(root)
             print('DAILY_VIDEO_MIGRATED_WITH_BACKUP' if backup else 'DAILY_VIDEO_ALREADY_MIGRATED')
+        elif args.action=='migrate-image-browser':
+            load_daily_config(root)
+            from .daily_image_browser import migrate_browser_images
+            backup=migrate_browser_images(root)
+            print('DAILY_IMAGE_BROWSER_MIGRATED_WITH_BACKUP' if backup else 'DAILY_IMAGE_BROWSER_ALREADY_MIGRATED')
+        elif args.action=='migrate-images':
+            load_daily_config(root)
+            from .daily_image_results import migrate_image_results
+            backup=migrate_image_results(root)
+            print('DAILY_IMAGE_MIGRATED_WITH_BACKUP' if backup else 'DAILY_IMAGE_ALREADY_MIGRATED')
         elif args.action=='run':
             load_daily_config(root)
             DailyStore(root/'.local/state.sqlite3')
@@ -144,9 +174,9 @@ def main(argv=None):
             from .daily_startup import pause
             pause(root)
             require(0<=args.wait<=30,'DAILY_STOP_WAIT_INVALID')
-            store=(DailyStore if args.review_task_id else DailyMaintenanceStore)(root/'.local/state.sqlite3')
+            store=(DailyStore if args.review_task_id or args.lost_document_task_id else DailyMaintenanceStore)(root/'.local/state.sqlite3')
             try:
-                result=request_stop(store,review_task_id=args.review_task_id)
+                result=request_stop(store,review_task_id=args.review_task_id,lost_document_task_id=args.lost_document_task_id)
             except BridgeError as error:
                 if error.code!='DAILY_GATEWAY_NOT_READY':raise
                 from .lock import ProcessLock
@@ -180,6 +210,20 @@ def main(argv=None):
             elif args.review_action=='recover-video-link':
                 from .daily_video_links import schedule_link
                 result=schedule_link(store,args.task_id,apply=args.apply,after_input_preflight_failure=args.after_input_preflight_failure)
+            elif args.review_action=='release-lost-video-document':
+                from .daily_headless_recovery import release
+                result=release(store,args.task_id,apply=args.apply)
+            elif args.review_action=='read-image-original':
+                from .daily_image_review import schedule_original
+                result=schedule_original(store,args.task_id,args.position,source_url=args.source_url,
+                    question_id=args.question_id,answer_id=args.answer_id,apply=args.apply)
+            elif args.review_action=='recover-image-reader':
+                from .daily_image_review import recover_closed_reader
+                result=recover_closed_reader(store,args.outbox_id,apply=args.apply)
+            elif args.review_action=='resume-image-close':
+                from .daily_image_review import resume_removed_link
+                from .daily_startup import read_json
+                result=resume_removed_link(store,args.outbox_id,read_json(args.observation),apply=args.apply)
             else:
                 config=load_daily_config(root,secret=read_secret(root))
                 sdk=require_sdk()

@@ -82,10 +82,16 @@ class DailyService:
                 target = {'id':None, 'scope':msg.scope.key(), 'chat_id':msg.scope.chat_id,
                           'root_id':msg.root_id, 'anchor_id':msg.message_id, 'thread_id':msg.thread_id}
                 explanation={'DAILY_POE_LOGIN_NOT_READY':'Poe 登录尚未确认，暂未接收这条问题或附件；原排队任务保留。请等待主机完成登录恢复后再发送。',
+                             'DAILY_IMAGE_REPLY_REQUIRED':'无法确定要回传哪次图片结果。请在原话题发送“发送原图 ”，空格后粘贴已收到的完整原图链接；不会重新生成。',
+                             'DAILY_IMAGE_REFERENCE_INVALID':'请在“发送原图 ”后仅粘贴一条已收到的完整原图链接，不附加其他文字或网址。',
+                             'DAILY_IMAGE_REFERENCE_UNVERIFIED':'该链接未对应本话题中你已收到的图片结果。请从原结果消息复制完整原图链接。',
+                             'DAILY_IMAGE_REFERENCE_AMBIGUOUS':'该链接对应多个已回传结果，无法确定原题。本次未读取或上传，请核对原结果。',
+                             'DAILY_IMAGE_REFERENCE_MISMATCH':'当前回复目标与所附原图链接不是同一条结果，本次未读取或上传。',
                              'FILE_COUNT_REJECTED':'本题最多5份，已有文件保留；这份文件未加入。',
                              'FILE_SIZE_REJECTED':'每份最多30MB（30,000,000字节），该文件未加入；已有文件保留。',
                              'FEISHU_POST_UNSUPPORTED':'这条富文本含尚不能完整读取的节点或字段，整条消息未加入。已有问题和文件保留；可改用普通文字并分别发送文件。',
                              'FEISHU_POST_ALTERNATE_MISMATCH':'这条消息的两份正文表示不一致，整条消息未加入，已有问题和文件保留。',
+                             'FEISHU_POST_LINK_MISMATCH':'链接显示文字与实际地址不同，无法确认原图引用，本条未执行。请粘贴已收到的完整原图链接。',
                              'FEISHU_POST_RESOURCE_AMBIGUOUS':'这条消息在正文和附件列表中重复引用了同一资源，无法确认数量，整条消息未加入。',
                              'DAILY_POST_COMMAND_UNSUPPORTED':'富文本不会执行命令。请将命令单独作为普通文字发送；本条未加入。',
                              'POE_BOT_MENTION_UNSUPPORTED':'本话题模型已固定，正文不能使用 @机器人 切换模型。请在新话题配置中选择模型；若只是展示提及示例，请自行改用全角＠。本条未加入，已有文件和问题保留。'}
@@ -106,11 +112,26 @@ class DailyService:
         topic = self.store.route(c, msg)
         command = msg.text.strip() if msg.kind in ('text', 'post') else ''
         require(msg.kind != 'post' or not command.startswith('/'), 'DAILY_POST_COMMAND_UNSUPPORTED')
+        from .daily_image_results import original_reply_command, original_reply_reference, request_original
+        image_reference = original_reply_reference(command)
+        if msg.kind in ('text','post') and (image_reference is not None or original_reply_command(command)):
+            require(not msg.file_references and msg.file_reference is None, 'DAILY_IMAGE_COMMAND_ATTACHMENTS_REJECTED')
+            result = request_original(c, self.store, msg, topic, source_url=image_reference)
+            self.issue_card(c, topic)
+            return result, topic['id']
         if command.startswith('/cancel '):
             tid = command.split(' ', 1)[1].strip()
             task = c.execute('SELECT t.*,j.batch_id FROM tasks t JOIN daily_jobs j ON j.task_id=t.id '
                              'WHERE t.id=? AND t.scope=?', (tid, msg.scope.key())).fetchone()
             require(task is not None, 'TASK_ACCESS_DENIED')
+            if task['state'] == 'RUNNING':
+                from .daily_answer_wait import cancel
+                cancel(c,tid,msg.scope.key())
+                sid=c.execute('SELECT session_id FROM daily_jobs WHERE task_id=?',(tid,)).fetchone()[0]
+                original=self.store.topic(c,sid,msg.scope.key())
+                self.store.emit_daily(c,'cancelled:'+tid,original,
+                    '已停止本机等待本题结果。请求可能已提交，Poe可能继续生成；不会重发，本话题保留供核对。')
+                return {'ok':True,'code':'DAILY_RESULT_CANCELLED'},sid
             require(task['state'] == 'QUEUED', 'TASK_ALREADY_STARTED_REVIEW_REQUIRED')
             self.store.cancel_queued(c, tid, msg.scope.key())
             c.execute("UPDATE daily_batches SET state='CANCELLED' WHERE id=?", (task['batch_id'],))
@@ -224,6 +245,10 @@ class DailyService:
         return self.store.topic(c, topic['id'], topic['scope'])
 
     def issue_card(self, c, topic):
+        if topic['state']=='DRAFT' and json.loads(topic['model'])['id']=='GPT-Image-2.5-Sunburst':
+            # An empty image draft still needs its own batch-scoped choice;
+            # this never changes the topic's frozen model/default parameters.
+            self.store.batch(c,topic,topic['anchor_id'])
         existing=c.execute("SELECT * FROM daily_cards WHERE session_id=? AND state='OPEN' ORDER BY rowid DESC LIMIT 1",
                            (topic['id'],)).fetchone()
         if existing:
@@ -264,9 +289,22 @@ class DailyService:
         elements = [info('模型：' + model['id']),info('生成此卡片时：'+execution_notice(c))]
         labels={'web_search':'联网搜索','verbosity':'回答详细程度','reasoning_effort':'推理强度',
                 'thinking_level':'思考级别','show_reasoning':'在Poe网页显示思考',
-                'task':'生成方式','resolution':'分辨率','aspect_ratio':'画面比例'}
+                'task':'生成方式','resolution':'分辨率','aspect_ratio':'画面比例','quality':'图片质量'}
         values={False:'关闭',True:'开启','none':'无','low':'低','medium':'中','high':'高','xhigh':'极高','max':'最大',
-                'Auto':'自动','Use references':'使用参考图片','360p':'360p','720p':'720p','1080p':'1080p','4K':'4K','16:9':'16:9','9:16':'9:16'}
+                'Auto':'自动','auto':'自动','Use references':'使用参考图片','360p':'360p','720p':'720p','1080p':'1080p','4K':'4K','16:9':'16:9','9:16':'9:16',
+                '1024x1024':'正方形（1:1）','1536x1024':'横向（3:2）','1024x1536':'纵向（2:3）'}
+        image_choice=None
+        if model['id'] == 'GPT-Image-2.5-Sunburst':
+            elements.append(info('生成图片默认回传可用原图链接，请及时保存。本题可选择回传全部原图文件，确认发送后生效；下一题恢复默认。'
+                                 '链接不可用时回传原文件；回执未知时暂停核对。'))
+            if batch and topic['state'] in ('DRAFT','ACTIVE'):
+                from .daily_image_results import batch_delivery
+                delivery=batch_delivery(batch)
+                elements.append(info('本题图片交付：'+('原图链接' if delivery=='link' else '全部原图文件')))
+                image_choice=button('本次回传原图' if delivery=='link' else '本次改回链接',
+                    'image_delivery',batch_id=batch['id'],delivery='file' if delivery=='link' else 'link')
+                if topic['state']=='ACTIVE':
+                    elements.append({'tag':'action','actions':[image_choice]})
         if topic['state'] == 'DRAFT':
             current = self.configuration_current(model)
             if model.get('configuration_notice'):elements.append(info(model['configuration_notice']))
@@ -293,6 +331,9 @@ class DailyService:
                 elements.append({'tag':'action','actions':[button('刷新本模型设置','refresh_model')]})
             elif fields:
                 start.update(name='start_topic', action_type='form_submit')
+                if image_choice:
+                    image_choice.update(name='image_delivery_choice',action_type='form_submit')
+                    fields.append(image_choice)
                 elements.append({'tag':'form', 'name':'topic_configuration', 'elements':fields + [start]})
             else:
                 elements.append({'tag':'action', 'actions':[start]})
@@ -352,6 +393,17 @@ class DailyService:
                     'FAILED':'上一题执行失败，未自动重试。','CANCELLED':'上一条排队问题已取消。',
                     'NEEDS_REVIEW':'上一题结果待核对。','CLOSED_UNCONFIRMED':'上一题已按未确认结果关闭，未重试。'}
             message=status.get(latest['state'],'上一题状态：'+latest['state'])
+            if latest['state']=='RUNNING':
+                from .daily_answer_wait import read
+                waiting=read(c,latest['id'])
+                if waiting:
+                    message={'GENERATING':'仍在生成，将继续检查原回答。','VERIFYING':'正在等待核对原请求的结果。',
+                             'NETWORK':'网页暂时不可读，等待连接恢复后核对原回答。',
+                             'PAUSED_CONNECTION':'结果读取连接中断，等待恢复；不会重发问题。',
+                             'PAUSED_SERVICE':'服务已暂停，原请求及结果读取进度已保存。',
+                             'DOWNLOADING':'视频已生成，正在读取原视频文件。'}.get(waiting['state'],message)
+                    if waiting['state'] in ('GENERATING','VERIFYING','NETWORK','PAUSED_CONNECTION','PAUSED_SERVICE'):
+                        elements.append({'tag':'action','actions':[button('停止等待本题结果','cancel_task',task_id=latest['id'])]})
             file_reply_id=uuid.uuid5(uuid.NAMESPACE_URL,'poe-bridge-daily:answer:'+latest['id']+':0').hex
             file_reply=c.execute("SELECT o.state,o.error_code FROM outbox o JOIN daily_outbox d ON d.id=o.id "
                                  "WHERE o.id=? AND d.msg_type='file' AND d.purpose='answer'",(file_reply_id,)).fetchone()
@@ -374,6 +426,9 @@ class DailyService:
                     '视频已生成，正在回传原下载链接。')
                 if link_reply['state']=='SENT' and file_reply and file_reply['state']=='UNKNOWN':
                     message+='此前文件上传仍待核对，原文件已保留，本话题保持暂停。'
+            from .daily_image_results import status_text
+            image_status=status_text(c,latest['id'])
+            if image_status:message=image_status
             elements.append(info(message))
             if latest['error_code'] and latest['state']!='SUCCEEDED':
                 elements.append(info(latest['error_code']))
@@ -433,7 +488,27 @@ class DailyService:
         if name in ('start','submit'):self.admit(c,topic)
         if name=='status':
             return
-        if name in ('model', 'refresh_model'):
+        if name=='image_delivery':
+            from .daily_model_support import IMAGE_MODEL, require_ready
+            model=json.loads(topic['model'])
+            require(topic['state'] in ('DRAFT','ACTIVE') and model['id']==IMAGE_MODEL,'DAILY_IMAGE_INPUT_CARD_REQUIRED')
+            require_ready(c,model)
+            batch=c.execute("SELECT * FROM daily_batches WHERE session_id=? AND scope=? AND state='OPEN'",
+                            (topic['id'],topic['scope'])).fetchone()
+            require(batch and batch['id']==value.get('batch_id'),'BATCH_ALREADY_FROZEN')
+            require(value.get('delivery') in ('link','file'),'DAILY_IMAGE_DELIVERY_INVALID')
+            if topic['state']=='DRAFT':
+                require(self.configuration_current(model),'MODEL_CONFIGURATION_UPDATED_REVIEW_REQUIRED')
+                raw=action.get('form_value')
+                require(type(raw) is dict and set(raw)==set(model['parameters']),'MODEL_PARAMETERS_INVALID')
+                parameters={k:json.loads(v) for k,v in raw.items()}
+                self.catalog.validate(model['id'],parameters)
+                c.execute('UPDATE daily_sessions SET parameters=? WHERE id=?',(encoded(parameters),topic['id']))
+            else:
+                require(action.get('form_value') in (None,{}),'TOPIC_CONFIGURATION_FROZEN')
+            c.execute('UPDATE daily_batches SET image_delivery=? WHERE id=?',(value['delivery'],batch['id']))
+            c.execute('UPDATE daily_sessions SET revision=revision+1 WHERE id=?',(topic['id'],))
+        elif name in ('model', 'refresh_model'):
             require(topic['state'] == 'DRAFT', 'TOPIC_CONFIGURATION_FROZEN')
             model = self.catalog.get(action.get('option') if name == 'model' else json.loads(topic['model'])['id'])
             parameters = self.catalog.defaults(model['id'])
@@ -446,6 +521,8 @@ class DailyService:
                         parameters[key] = value
             c.execute('UPDATE daily_sessions SET model=?,parameters=?,revision=revision+1 WHERE id=?',
                       (encoded(model), encoded(parameters), topic['id']))
+            if model['id']=='GPT-Image-2.5-Sunburst':
+                self.store.batch(c,topic,topic['anchor_id'])
         elif name == 'start':
             require(topic['state'] == 'DRAFT', 'TOPIC_CONFIGURATION_FROZEN')
             require(topic['root_id'] is not None, 'TOPIC_ROOT_CARD_NOT_DELIVERED')
@@ -469,6 +546,8 @@ class DailyService:
                 require_generation_ready(c, model)
             # Only an accepted start binds the clicked configuration card as the
             # native topic root; saving a blocked draft must never rebind it.
+            from .daily_model_support import require_ready
+            require_ready(c, model)
             c.execute("UPDATE daily_sessions SET parameters=?,state='STARTING',root_id=?,anchor_id=?,revision=revision+1 WHERE id=?",
                       (encoded(values), start_root_id, start_root_id, topic['id']))
             topic=self.store.topic(c,topic['id'],topic['scope'])
@@ -513,6 +592,12 @@ class DailyService:
             task=c.execute('SELECT t.state,j.batch_id FROM tasks t JOIN daily_jobs j ON j.task_id=t.id '
                 'WHERE t.id=? AND t.scope=? AND j.session_id=?',(tid,topic['scope'],topic['id'])).fetchone()
             require(task is not None,'TASK_ACCESS_DENIED')
+            if task['state']=='RUNNING':
+                from .daily_answer_wait import cancel
+                cancel(c,tid,topic['scope'])
+                self.store.emit_daily(c,'cancelled:'+tid,topic,
+                    '已停止本机等待本题结果。请求可能已提交，Poe可能继续生成；不会重发，本话题保留供核对。')
+                return
             require(task['state']=='QUEUED','TASK_ALREADY_STARTED_REVIEW_REQUIRED')
             self.store.cancel_queued(c,tid,topic['scope'])
             c.execute("UPDATE daily_batches SET state='CANCELLED' WHERE id=?",(task['batch_id'],))
@@ -545,6 +630,16 @@ class DailyService:
 
     def _topic_started(self, c, topic):
         require(topic['state'] == 'ACTIVE', 'TOPIC_NOT_STARTED')
+        from .daily_model_support import require_ready
+        try:
+            require_ready(c, json.loads(topic['model']))
+        except BridgeError as error:
+            c.execute("UPDATE daily_sessions SET state='REVIEW',revision=revision+1 WHERE id=?", (topic['id'],))
+            topic=self.store.topic(c,topic['id'],topic['scope'])
+            self.store.emit_daily(c,'model-unavailable:'+topic['id'],topic,
+                '本模型执行能力暂未就绪，问题及文件已保留，没有发送至Poe。\n'+error.code,purpose='execution_error')
+            self.issue_card(c,topic)
+            return
         batch = c.execute("SELECT * FROM daily_batches WHERE session_id=? AND state='OPEN'", (topic['id'],)).fetchone()
         files = batch and c.execute("SELECT 1 FROM daily_files WHERE batch_id=? AND state!='REMOVED'", (batch['id'],)).fetchone()
         video_unavailable = False

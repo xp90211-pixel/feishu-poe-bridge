@@ -213,6 +213,14 @@ const observedControls = {
     ['Model controls', 'Reasoning Effort', ['low','medium','high','xhigh']]],
   'muse-spark-1-1': [['Generation', 'Web Search', null],
     ['Generation', 'Reasoning Effort', ['low','medium','high']]],
+  'Grok-4.7': [['Model controls', 'Web Search', null],
+    ['Model controls', 'Reasoning Effort', ['low','medium','high','xhigh']]],
+  'GPT-6-Astra': [['Generation', 'Web Search', null],
+    ['Generation', 'Reasoning effort', ['low','medium','high','xhigh','max']]],
+  'Claude-Opus-5.5': [['Generation', 'Web Search', null],
+    ['Generation', 'Effort', ['low','medium','high','xhigh','max']], ['Generation', 'Show reasoning', null]],
+  'GPT-Image-2.5-Sunburst': [['Generation','Aspect Ratio',['auto','1024x1024','1536x1024','1024x1536']],
+    ['Generation','Quality',['auto','low','medium','high','xhigh','max']]],
 };
 function parameterFixture(mid, options = {}) {
   const f = fixture(options), model = structuredClone(catalog.find(entry => entry.id === mid));
@@ -234,7 +242,7 @@ function parameterFixture(mid, options = {}) {
   return {f,j};
 }
 
-for (const mid of Object.keys(observedControls)) {
+for (const mid of Object.keys(observedControls).filter(mid=>mid!=='GPT-Image-2.5-Sunburst')) {
   test(`${mid} applies its observed controls and reads back on a separate call`, async () => {
     for (const drawer of [false,true]) {
       const {f,j} = parameterFixture(mid, {drawer});
@@ -244,7 +252,7 @@ for (const mid of Object.keys(observedControls)) {
       assert.equal(f.input.value,''); assert.equal((await f.adapter.fill(j)).ok,false);
       const readback = await f.adapter.prepare(j);
       assert.equal(readback.prepared,true,readback.code); assert.deepEqual(readback.parameters,j.parameters);
-      assert.deepEqual([...f.panel.querySelectorAll('input')].map(node=>node.checked),mid === 'Claude-Fable-5.1' ? [false,false] : [false]);
+      assert.deepEqual([...f.panel.querySelectorAll('input')].map(node=>node.checked),mid.startsWith('Claude-') ? [false,false] : [false]);
       assert.equal(f.panel.querySelector('select').value,'low'); assert.equal(f.clicks(),0);
       assert.equal((await f.adapter.fill(j)).ok,true); assert.equal((await f.adapter.ready(j)).ready,true);
       assert.equal((await f.adapter.submit(j)).clicked,true); assert.equal(f.clicks(),1);
@@ -257,6 +265,103 @@ for (const mid of Object.keys(observedControls)) {
     }
   });
 }
+
+function sunburstImages(answer,count=1) {
+  const body=answer.querySelector('[class*="Message_selectableText__"]');
+  body.innerHTML=Array.from({length:count},(_,i)=>`<p><span class="MarkdownImage_imageContainer__observed">
+    <img class="MarkdownImage_image__observed" src="https://pfst.cf2.poecdn.net/base/image/${String(i+1).padStart(64,'0')}?w=1024&h=1024&pmaid=12345">
+    <canvas width="1024" height="1024" class="MarkdownImage_placeholder__observed"></canvas>
+    <button data-downloading="false" class="MarkdownImage_downloadImageButton__observed"></button></span></p>`).join('');
+  for(const img of body.querySelectorAll('img'))Object.defineProperties(img,{
+    complete:{value:true,configurable:true},naturalWidth:{value:1024,configurable:true},naturalHeight:{value:1024,configurable:true},
+    currentSrc:{get(){return this.getAttribute('src');}}});
+  return body;
+}
+
+test('Sunburst prepares only its two observed parameters and persists all image sources, not avatars or text',async()=>{
+  const {f,j}=parameterFixture('GPT-Image-2.5-Sunburst');
+  await fillReady(f,j);await f.adapter.submit(j);f.location.href=CHAT;
+  f.message('message-901','user',j.question);
+  const answer=f.message('message-902','assistant','');sunburstImages(answer,2);
+  answer.insertAdjacentHTML('afterbegin','<img src="https://qph.cf2.poecdn.net/avatar?q=200">');
+  const result=await f.adapter.observe(j);
+  assert.equal(result.complete,true,result.code);assert.equal(result.result_type,'images');assert.equal(result.answer,undefined);
+  assert.equal(result.images.length,2);assert.equal(f.clicks(),1);
+  await clean(f,j);
+});
+
+test('Sunburst image loading waits, while foreign sources, thumbnails and duplicate images stop without resend',async()=>{
+  for(const kind of ['loading','foreign','duplicate','thumbnail','missing-download','extra-image']){
+    const {f,j}=parameterFixture('GPT-Image-2.5-Sunburst');
+    await fillReady(f,j);await f.adapter.submit(j);f.location.href=CHAT;f.message('message-901','user',j.question);
+    const answer=f.message('message-902','assistant',''),body=sunburstImages(answer);
+    const img=body.querySelector('img');
+    if(kind==='loading')Object.defineProperty(img,'complete',{value:false});
+    if(kind==='foreign')img.setAttribute('src','https://example.com/foreign.png');
+    if(kind==='duplicate')body.append(body.firstElementChild.cloneNode(true));
+    if(kind==='thumbnail')Object.defineProperty(img,'naturalWidth',{value:200});
+    if(kind==='missing-download')body.querySelector('button').remove();
+    if(kind==='extra-image')body.insertAdjacentHTML('beforeend','<img src="https://example.com/extra">');
+    const result=await f.adapter.observe(j);
+    assert.equal(kind==='loading'?result.pending_reason:result.code,kind==='loading'?'images_loading':'DAILY_IMAGE_RESULT_UNVERIFIED',kind);
+    assert.equal(f.clicks(),1);
+  }
+});
+
+test('separate image reader verifies exact original question, model and every image without submission actions',async()=>{
+  const {f,j}=parameterFixture('GPT-Image-2.5-Sunburst');
+  f.location.href=CHAT;f.message('message-901','user',j.question);
+  const answer=f.message('message-902','assistant','');sunburstImages(answer,2);
+  const binding={url:CHAT,question_id:'message-901',answer_id:'message-902'};
+  const result=await f.adapter.recheckVideo(j,binding,Date.now()+60000,true);
+  assert.equal(result.ok,true,result.code);assert.equal(result.complete,true);assert.equal(result.images.length,2);
+  assert.equal(f.clicks(),0);assert.equal(f.openClicks(),0);
+  answer.id='message-903';
+  assert.equal((await f.adapter.recheckVideo(j,binding,Date.now()+60000,true)).ok,false);
+});
+
+test('original image result reader accepts later conversation rows but binds every read to the original pair and source',async()=>{
+  const {f,j}=parameterFixture('GPT-Image-2.5-Sunburst');
+  f.location.href=CHAT;f.message('message-901','user',j.question);
+  const answer=f.message('message-902','assistant','');sunburstImages(answer);
+  f.message('message-903','user','later question');f.message('message-904','assistant','later answer');
+  const binding={url:CHAT,question_id:'message-901',answer_id:'message-902'};
+  Object.assign(j,{target_url:CHAT,last_question_id:'message-901',last_answer_id:'message-902'});
+  const seen=[];Object.assign(f.win,{AbortController,setTimeout,clearTimeout,btoa,fetch:async(url,options)=>{
+    seen.push(options.method);return {status:200,url,type:'cors',redirected:false,
+      headers:{get:key=>key==='content-type'?'image/webp':null},body:{getReader:()=>({
+        read:async()=>({done:true,value:new Uint8Array([4,5,6])}),cancel(){},releaseLock(){}})}};}});
+  let result=await f.adapter.recheckVideo(j,binding,Date.now()+10000,true,true);
+  assert.equal(result.complete,true,result.code);
+  const raw=result.images[0],args={position:0,image:{height:raw.height,source_url:raw.source_url,width:raw.width}};
+  assert.equal((await f.adapter.resultImage(j,'link',args)).proof.available,true);
+  assert.equal((await f.adapter.resultImage(j,'open',args)).mime,'image/webp');
+  assert.equal((await f.adapter.resultImage(j,'read',{offset:0})).data,'BAUG');
+  assert.equal((await f.adapter.resultImage(j,'read',{offset:3})).done,true);
+  assert.equal((await f.adapter.recheckClose(j,binding)).close_safe,true);
+  assert.equal((await f.adapter.resultImage(j,'open',args)).code,'DAILY_IMAGE_DOWNLOAD_ALREADY_ATTEMPTED');
+  answer.querySelector('img').setAttribute('src','https://example.com/wrong');
+  assert.equal((await f.adapter.resultImage(j,'read',{offset:3})).ok,false);
+  assert.deepEqual(seen,['HEAD','GET']);assert.equal(f.clicks(),0);assert.equal(f.selections(),0);
+});
+
+test('image input stays generic and upload must preserve frozen aspect ratio and quality',async()=>{
+  for(const changed of [false,true]){
+    const {f,j}=parameterFixture('GPT-Image-2.5-Sunburst');
+    const files=[new File(['opaque attachment bytes'],'source.unlisted',{type:'application/x-unlisted'})];
+    j.files=job({files}).files;
+    await fillReady(f,j,files);
+    assert.equal((await f.adapter.submit(j)).code,'DAILY_PAGE_REFERENCE_PARAMETERS_UNVERIFIED');
+    if(changed)f.panel.querySelectorAll('select')[1].value='high';
+    const verified=await f.adapter.verifyParameters(j);
+    if(changed){assert.equal(verified.code,'DAILY_PAGE_PARAMETERS_MISMATCH');assert.equal(f.clicks(),0);}
+    else{
+      assert.equal(verified.verified,true,verified.code);
+      assert.deepEqual(verified.parameters,j.parameters);
+      assert.equal((await f.adapter.submit(j)).clicked,true);assert.equal(f.clicks(),1);
+    }
+  }
+});
 
 test('all advertised options, including Claude max and display toggle, match observed native controls', async () => {
   for (const mid of Object.keys(observedControls)) {
@@ -563,6 +668,127 @@ test('pre-completion, editing, unknown controls and changed sources still stop v
   }
 });
 
+test('generic result wait refreshes an expired HEAD proof using the same actual media',async t=>{
+  let now=100000;t.mock.method(Date,'now',()=>now);
+  const v=await videoPageFixture({reference:true}),{f,j}=v;emptyVideoComposer(f);
+  const reader=createDailyPageAdapter({document:f.doc,window:f.win,location:f.location});
+  const binding={url:CHAT,question_id:'message-101',answer_id:'message-102'};
+  const first=await reader.recheckVideo(j,binding,now+10000,true);
+  assert.equal(first.available,true);assert.equal(v.fetches(),1);
+  now+=500;await reader.recheckVideo(j,binding,now+10000,true);assert.equal(v.fetches(),1);
+  now+=40000;f.win.navigator={onLine:false};
+  assert.equal((await reader.recheckVideo(j,binding,now+10000,true)).code,'DAILY_RESULT_NETWORK_UNAVAILABLE');
+  f.win.navigator.onLine=true;
+  const next=await reader.recheckVideo(j,binding,now+10000,true);
+  assert.equal(next.checked_at_ms,now);assert.equal(v.fetches(),2);
+  assert.equal(next.url,first.url);assert.equal(f.clicks(),1);
+});
+
+test('a completed reader video with unsupported HEAD falls back to its original bytes once',async()=>{
+  const v=await videoPageFixture(),{f,j}=v;emptyVideoComposer(f);
+  const fetch=f.win.fetch,methods=[];f.win.fetch=async(...args)=>{
+    methods.push(args[1].method);const reply=await fetch(...args);
+    return args[1].method==='HEAD'?{...reply,status:405}:reply;
+  };
+  const reader=createDailyPageAdapter({document:f.doc,window:f.win,location:f.location});
+  const binding={url:CHAT,question_id:'message-101',answer_id:'message-102'};
+  const result=await reader.recheckVideo(j,binding,Date.now()+10000,true);
+  assert.equal(result.complete,true);assert.equal(result.available,false);
+  await reader.recheckVideo(j,binding,Date.now()+10000,true);assert.equal(v.fetches(),1);
+  assert.equal((await reader.resultVideo(j,'open')).ok,true);
+  assert.equal((await reader.resultVideo(j,'open')).code,'DAILY_VIDEO_DOWNLOAD_ALREADY_ATTEMPTED');
+  assert.equal((await reader.resultVideo(j,'read',0)).data,'BAUG');
+  assert.equal((await reader.resultVideo(j,'read',3)).done,true);
+  assert.equal((await reader.recheckClose(j,binding)).close_safe,true);
+  assert.deepEqual(methods,['HEAD','GET']);assert.equal(f.clicks(),1);
+});
+
+test('generic reader waits for main hydration and the exact answer across every text model',async()=>{
+  const models=catalog.filter(m=>m.enabled&&!m.profile.startsWith('omni'));
+  assert.equal(models.length,8);
+  for(const model of models){
+    const f=fixture(),j=job({model,target_url:model.url,
+      parameters:Object.fromEntries(Object.entries(model.parameters).map(([key,value])=>[key,value.default]))});
+    f.doc.querySelector('h2').textContent=model.label??model.id;f.location.href=CHAT;
+    f.message('message-101','user',j.question);
+    const a=f.message('message-102','assistant','still generating',{complete:false});
+    const main=f.doc.querySelector('main');main.remove();
+    const reader=createDailyPageAdapter({document:f.doc,window:f.win,location:f.location});
+    let binding={url:CHAT,question_id:'message-101',answer_id:null};
+    assert.equal((await reader.recheckVideo(j,binding,Date.now()+10000,true)).code,'DAILY_PAGE_LOADING',model.id);
+    f.doc.body.prepend(main);
+    const candidate=await reader.recheckVideo(j,binding,Date.now()+10000,true);
+    assert.equal(candidate.complete,false,JSON.stringify(candidate));binding=candidate.binding;
+    a.setAttribute('data-complete','true');a.querySelector('[class*="selectableText"]').textContent='the original answer';
+    const done=await reader.recheckVideo(j,binding,Date.now()+10000,true);
+    assert.equal(done.answer,'the original answer',model.id);assert.equal(done.complete,true);
+    assert.equal(f.clicks(),0);assert.equal(f.selections(),0);
+  }
+});
+
+test('an explicit upstream retry control terminates observation without clicking it',async()=>{
+  const f=fixture(),j=job();await fillReady(f,j);await f.adapter.submit(j);f.location.href=CHAT;
+  f.message('message-101','user',j.question);const a=f.message('message-102','assistant','',{complete:false});
+  a.insertAdjacentHTML('beforeend','<button aria-label="Retry"></button>');
+  let retries=0;a.lastElementChild.onclick=()=>{retries++;};
+  assert.equal((await f.adapter.observe(j)).code,'DAILY_PAGE_UPSTREAM_FAILED');
+  emptyVideoComposer(f);const reader=createDailyPageAdapter({document:f.doc,window:f.win,location:f.location});
+  assert.equal((await reader.recheckVideo(j,{url:CHAT,question_id:'message-101',answer_id:'message-102'},Date.now()+10000,true)).code,
+    'DAILY_PAGE_UPSTREAM_FAILED');
+  assert.equal(retries,0);assert.equal(f.clicks(),1);
+});
+
+test('new result document checks original video and references with one HEAD and no generation actions',async()=>{
+  const v=await videoPageFixture({reference:true}),{f,j}=v;emptyVideoComposer(f);
+  const context={document:f.doc,window:f.win,location:f.location,structuredClone,File,Blob,TextEncoder,TextDecoder};
+  runInNewContext(readFileSync(bundleFile,'utf8'),context);const api=context.__feishuPoeDailyPageV3;
+  const binding={url:CHAT,question_id:'message-101',answer_id:'message-102'},deadline_ms=Date.now()+60000;
+  const result=await api.call('video_recheck',{job:j,binding,deadline_ms});
+  assert.equal(result.complete,true,result.code);assert.equal(result.read_only,true);assert.equal(result.available,true);
+  for(const action of ['init','submit','prepare','fill','receiver','frame','set_files','video_open','cleanup','recovery_init'])
+    assert.equal((await api.call(action,{task_id:j.task_id,job:j})).code,'DAILY_VIDEO_RECHECK_READ_ONLY',action);
+  assert.equal((await api.call('video_recheck',{job:j,binding,deadline_ms})).code,'DAILY_VIDEO_LINK_ALREADY_ATTEMPTED');
+  assert.equal((await api.call('video_recheck_close',{task_id:j.task_id,binding})).close_safe,true);
+  assert.equal(f.clicks(),1);assert.equal(v.fetches(),1);
+});
+
+test('generating video exports only a candidate pair and independent pending check does not HEAD',async()=>{
+  const v=await videoPageFixture({reference:true}),{f,j}=v;emptyVideoComposer(f);
+  v.answer.setAttribute('data-complete','false');
+  f.doc.querySelector('main').insertAdjacentHTML('beforeend','<button aria-label="Stop message"></button>');
+  const original=await f.adapter.observe(j);
+  assert.equal(original.complete,false);assert.equal(original.pending_reason,'video_generating');
+  assert.equal(original.pending_answer_id,'message-102');assert.equal(original.answer_id,undefined);
+  const reader=createDailyPageAdapter({document:f.doc,window:f.win,location:f.location});
+  const binding={url:CHAT,question_id:'message-101',answer_id:'message-102'};
+  assert.equal((await reader.recheckVideo(j,binding,Date.now()+60000)).complete,false);
+  assert.equal((await reader.recheckClose(j,binding)).close_safe,true);
+  assert.equal((await f.adapter.verifyVideoClose(j,binding)).page_cleanup_verified,false);
+  assert.equal(v.fetches(),0);assert.equal(f.clicks(),1);
+});
+
+test('result recheck refuses changed question, answer, URL, model, references, draft and user intervention',async()=>{
+  for(const mode of ['question','answer','url','model','reference','draft','intervention','expired']) {
+    const v=await videoPageFixture({reference:true}),{f,j}=v;emptyVideoComposer(f);
+    const reader=createDailyPageAdapter({document:f.doc,window:f.win,location:f.location});
+    const binding={url:CHAT,question_id:'message-101',answer_id:'message-102'};
+    const deadline=Date.now()+(mode==='expired'?-1:60000);
+    if(mode==='question')binding.question_id='message-999';
+    if(mode==='answer')binding.answer_id='message-999';
+    if(mode==='url')binding.url='https://poe.com/chat/foreign1234';
+    if(mode==='model')f.doc.querySelector('h2').textContent='another model';
+    if(mode==='reference')f.doc.querySelector('img[alt="ref.webp"]').setAttribute('alt','other.webp');
+    if(mode==='draft')f.input.value='keep this draft';
+    if(mode==='intervention') {
+      v.answer.setAttribute('data-complete','false');
+      assert.equal((await reader.recheckVideo(j,binding,deadline)).complete,false);
+      trustedInput(f,f.input,'input');v.answer.setAttribute('data-complete','true');
+    }
+    assert.equal((await reader.recheckVideo(j,binding,deadline)).ok,false,mode);
+    assert.equal(v.fetches(),0,mode);assert.equal(f.clicks(),1,mode);
+  }
+});
+
 test('explicit recovery binds original Q/A and references, never edits or submits',async()=>{
   const v=await videoPageFixture({reference:true}),{f,j}=v;
   emptyVideoComposer(f);
@@ -679,6 +905,78 @@ test('Omni loading reveals only its bound player once and returns video identity
   assert.equal((await f.adapter.videoRead(j,3)).done,true);
   assert.equal((await f.adapter.videoOpen(j)).code,'DAILY_VIDEO_DOWNLOAD_ALREADY_ATTEMPTED');
   await clean(f,j);assert.equal(v.fetches(),1);assert.equal(f.clicks(),1);
+});
+
+async function unmountedVideoFixture() {
+  const v=await videoPageFixture(),attachment=v.player.parentElement;
+  const children=[...attachment.childNodes];attachment.replaceChildren();
+  let reveals=0;attachment.scrollIntoView=()=>{reveals++;};
+  return {...v,attachment,children,shellReveals:()=>reveals};
+}
+
+test('unresolved Omni shell is revealed once but needs the full bound ready layout before completion',async()=>{
+  const v=await unmountedVideoFixture(),{f,j}=v;
+  for(let n=0;n<3;n++) {
+    const pending=await f.adapter.observe(j);
+    assert.equal(pending.ok,true);assert.equal(pending.complete,false);
+    assert.equal(pending.pending_reason,'video_loading');
+    assert.equal(pending.answer_id,undefined);assert.equal(pending.video,undefined);
+  }
+  assert.equal(v.shellReveals(),1);assert.equal(v.fetches(),0);
+  assert.equal((await f.adapter.videoOpen(j)).ok,false);
+  v.attachment.append(...v.children);
+  const done=await f.adapter.observe(j);
+  assert.equal(done.complete,true);assert.equal(done.answer_id,'message-102');
+  assert.equal(done.question_id,'message-101');assert.equal(done.result_type,'video');
+  assert.equal(v.shellReveals(),1);assert.equal(v.revealed(),0);
+  assert.equal(v.fetches(),0);assert.equal(f.clicks(),1);
+});
+
+test('an unchanged lazy Omni shell keeps waiting without a poll-count generation deadline',async()=>{
+  const v=await unmountedVideoFixture(),{f,j}=v;
+  for(let n=0;n<100;n++)assert.equal((await f.adapter.observe(j)).complete,false);
+  v.attachment.append(...v.children);assert.equal((await f.adapter.observe(j)).complete,true);
+  assert.equal((await f.adapter.submit(j)).code,'DAILY_PAGE_SUBMIT_ALREADY_ATTEMPTED');
+  assert.equal(v.shellReveals(),1);assert.equal(v.fetches(),0);assert.equal(f.clicks(),1);
+});
+
+test('shell waiting pins the observed question and answer and cannot accept a foreign source',async()=>{
+  for(const mode of ['question-id','answer-id','question','url','source']) {
+    const v=await unmountedVideoFixture(),{f,j}=v;
+    assert.equal((await f.adapter.observe(j)).ok,true);
+    v.attachment.append(...v.children);
+    if(mode==='question-id')f.doc.querySelector('#message-101').id='message-201';
+    if(mode==='answer-id')v.answer.id='message-202';
+    if(mode==='question')f.doc.querySelector('[class*="Message_selectableText__"]').textContent='other question';
+    if(mode==='url')f.location.href='https://poe.com/chat/otherchat1234';
+    if(mode==='source')v.player.querySelector('source').setAttribute('src','https://example.invalid/video');
+    assert.equal((await f.adapter.observe(j)).ok,false,mode);
+    assert.equal(v.shellReveals(),1);assert.equal(v.fetches(),0);assert.equal(f.clicks(),1);
+  }
+});
+
+test('unknown media and multiple or hidden shells do not gain a reveal or a loading exception',async()=>{
+  for(const mode of ['audio','source','iframe','object','embed','duplicate','hidden','wrong-model']) {
+    const v=await unmountedVideoFixture(),{f,j}=v;
+    if(['audio','source','iframe','object','embed'].includes(mode))v.attachment.append(f.doc.createElement(mode));
+    if(mode==='duplicate')v.attachment.after(v.attachment.cloneNode(true));
+    if(mode==='hidden')v.attachment.hidden=true;
+    if(mode==='wrong-model')v.answer.querySelector('[class*="BotHeader_name__"]').textContent='Other-Bot';
+    assert.equal((await f.adapter.observe(j)).ok,false,mode);
+    assert.equal(v.shellReveals(),0);assert.equal(v.fetches(),0);assert.equal(f.clicks(),1);
+  }
+});
+
+test('a recognized video cannot return to shell waiting and reset the bounded attempt',async()=>{
+  for(const initiallyUnmounted of [true,false]) {
+    const v=await unmountedVideoFixture(),{f,j}=v;
+    if(initiallyUnmounted)await f.adapter.observe(j);
+    v.attachment.append(...v.children);
+    assert.equal((await f.adapter.observe(j)).complete,true);
+    v.attachment.replaceChildren();
+    assert.equal((await f.adapter.observe(j)).code,'DAILY_VIDEO_LAYOUT_PLAYER_A1_P0_V0_C0_S1_R0');
+    assert.equal(v.shellReveals(),Number(initiallyUnmounted));assert.equal(v.fetches(),0);assert.equal(f.clicks(),1);
+  }
 });
 
 test('native video mounting waits through placeholder to ready with one send, one reveal and no early fetch',async()=>{

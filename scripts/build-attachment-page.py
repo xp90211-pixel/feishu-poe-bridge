@@ -81,9 +81,9 @@ def main():
             'return modules["attachment-followup-dom.mjs"].installAttachmentFollowupDom();'),
             'Attachment follow-up bundle',5),
         (args.daily_output,build(
-            ['daily-files.mjs','daily-video.mjs','daily-page.mjs','daily-content.mjs'],
+            ['daily-files.mjs','daily-video.mjs','daily-image.mjs','daily-page.mjs','daily-content.mjs'],
             'return modules["daily-content.mjs"].installDailyContent();'),
-            'Daily service page bundle',4)]
+            'Daily service page bundle',5)]
     for target,result,label,count in outputs:
         if args.check:
             if not target.is_file() or target.read_bytes()!=result.encode():

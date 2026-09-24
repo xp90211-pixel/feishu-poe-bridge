@@ -49,7 +49,7 @@ def _resource(node, *, image=False):
 def _body(rows):
     require(type(rows) is list)
     require(len(rows) <= PARAGRAPH_LIMIT, 'FEISHU_POST_TOO_LARGE')
-    lines, resources, nodes, size = [], [], 0, 0
+    lines, resources, nodes, size, links = [], [], 0, 0, 0
     for row in rows:
         require(type(row) is list)
         nodes += len(row)
@@ -65,6 +65,15 @@ def _body(rows):
                         and all(isinstance(x, str) and x in STYLES for x in styles), 'FEISHU_POST_UNSUPPORTED')
                 require(node.get('un_escape', False) is False, 'FEISHU_POST_UNSUPPORTED')
                 parts.append(_text(node.get('text')))
+            elif tag == 'a':
+                # Only an explicit original-image command may use this node.
+                # Preserve both display and destination; never hide a different
+                # href behind a label or fetch the incoming URL.
+                require(not set(node) - {'tag', 'text', 'href'}, 'FEISHU_POST_UNSUPPORTED')
+                label, href = _text(node.get('text')), _text(node.get('href'))
+                require(label == href, 'FEISHU_POST_LINK_MISMATCH')
+                parts.append(label)
+                links += 1
             elif tag == 'code_block':
                 require(not set(node) - {'tag', 'text', 'language'}, 'FEISHU_POST_UNSUPPORTED')
                 language = node.get('language', '')
@@ -83,7 +92,7 @@ def _body(rows):
         size += len(line) + bool(lines)
         require(size <= TEXT_LIMIT, 'FEISHU_POST_TOO_LARGE')
         lines.append(line)
-    return '\n'.join(lines), tuple(resources), nodes
+    return '\n'.join(lines), tuple(resources), nodes, links
 
 
 def parse_daily_post(raw):
@@ -100,10 +109,11 @@ def parse_daily_post(raw):
         require(type(doc) is dict and 'content' in doc)
         require(not set(doc) - {'title', 'content', 'content_v2', 'files'}, 'FEISHU_POST_UNSUPPORTED')
         title = _text(doc.get('title', ''))
-        body, inline, nodes = _body(doc['content'])
+        body, inline, nodes, links = _body(doc['content'])
         if 'content_v2' in doc:
-            other_body, other_resources, _ = _body(doc['content_v2'])
+            other_body, other_resources, _, other_links = _body(doc['content_v2'])
             require((body, inline) == (other_body, other_resources), 'FEISHU_POST_ALTERNATE_MISMATCH')
+            links = max(links, other_links)
         files = doc.get('files', [])
         require(type(files) is list)
         require(nodes + len(files) <= NODE_LIMIT, 'FEISHU_POST_TOO_LARGE')
@@ -116,6 +126,9 @@ def parse_daily_post(raw):
         text = title + ('\n' if title and body else '') + body
         require(len(text) <= TEXT_LIMIT, 'FEISHU_POST_TOO_LARGE')
         require(text.strip() or inline or attached, 'FEISHU_POST_EMPTY')
+        if links:
+            from .daily_image_results import original_reply_reference
+            require(links == 1 and original_reply_reference(text) is not None, 'FEISHU_POST_UNSUPPORTED')
         return text, inline + attached
     except BridgeError:
         raise

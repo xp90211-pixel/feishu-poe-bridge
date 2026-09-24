@@ -3,6 +3,7 @@
 // Instantiate in the selected document's ISOLATED world. The Host owns the
 // persistent task/intent/outbox and must record intent BEFORE submit().
 import {inspectDailyVideoResult, inspectDailyVideoLink, DailyVideoDownload, isBoundVideoPlayback} from './daily-video.mjs';
+import {inspectDailyImages,DailyImageDownload,inspectDailyImageLink} from './daily-image.mjs';
 export function createDailyPageAdapter({document: doc = globalThis.document,
   window: win = globalThis, location: loc = globalThis.location} = {}) {
   const CHAT = /^https:\/\/poe\.com\/chat\/[A-Za-z0-9]{8,64}$/u;
@@ -34,6 +35,19 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
     'muse-v1': {id: 'muse-spark-1-1', specs: [
       ['web_search', 'Generation', 'Web Search', null],
       ['reasoning_effort', 'Generation', 'Reasoning Effort', ['low', 'medium', 'high']]]},
+    'grok-47-v1': {id: 'Grok-4.7', specs: [
+      ['web_search', 'Model controls', 'Web Search', null],
+      ['reasoning_effort', 'Model controls', 'Reasoning Effort', ['low', 'medium', 'high', 'xhigh']]]},
+    'astra-v1': {id: 'GPT-6-Astra', specs: [
+      ['web_search', 'Generation', 'Web Search', null],
+      ['reasoning_effort', 'Generation', 'Reasoning effort', ['low', 'medium', 'high', 'xhigh', 'max']]]},
+    'claude-opus-v1': {id: 'Claude-Opus-5.5', specs: [
+      ['web_search', 'Generation', 'Web Search', null],
+      ['reasoning_effort', 'Generation', 'Effort', ['low', 'medium', 'high', 'xhigh', 'max']],
+      ['show_reasoning', 'Generation', 'Show reasoning', null]]},
+    'sunburst-image-v1': {id: 'GPT-Image-2.5-Sunburst', specs: [
+      ['aspect_ratio', 'Generation', 'Aspect Ratio', ['auto', '1024x1024', '1536x1024', '1024x1536']],
+      ['quality', 'Generation', 'Quality', ['auto', 'low', 'medium', 'high', 'xhigh', 'max']]]},
     'omni-video-v1': {id: 'Gemini-Omni-1.1-Flash', specs: [
       ['task', 'Generation', 'Task', ['Auto']],
       ['resolution', 'Generation', 'Resolution', ['360p', '720p', '1080p', '4K']],
@@ -44,6 +58,7 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
       ['aspect_ratio', 'Generation', 'Aspect ratio', ['16:9', '9:16']]]},
   };
   const isVideo = job => ['omni-video-v1', 'omni-video-v2'].includes(job.model.profile);
+  const isImage = job => job.model.profile === 'sunburst-image-v1';
   const fail = code => { throw Object.assign(new Error(code), {dailyCode: code}); };
   const require = (condition, code) => { if (!condition) fail(code); };
   const list = (root, selector) => Array.from(root.querySelectorAll(selector));
@@ -75,6 +90,8 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
   const inspectedResults = new Set();
   const revealedResults = new Set();
   let inspectionBusy = false;
+  let resultCheck = null;
+  const recheckIntervention = event => { if (event.isTrusted && resultCheck) resultCheck.intervened = true; };
   const intervention = event => {
     if (!active || !event.isTrusted || ownAction) return;
     if (!active.intervened && active.phase === 'COMPLETE' && isVideo(active.job)) {
@@ -85,6 +102,8 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
   const events = ['pointerdown', 'keydown', 'input', 'change'];
   const own = callback => { ownAction++; try { return callback(); } finally { ownAction--; } };
   const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+  const sameImage=(a,b)=>plain(a)&&plain(b)&&Object.keys(a).length===3&&Object.keys(b).length===3
+    && ['source_url','width','height'].every(k=>a[k]===b[k]);
 
   function jobCopy(job) {
     require(plain(job) && text(job.task_id, 256) && text(job.session_id, 256)
@@ -100,6 +119,7 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
     const keys = Object.keys(job.parameters).sort();
     require(job.model.id !== 'Gemini-Omni-1.1-Flash' || isVideo(job),
       'DAILY_PAGE_PARAMETERS_UNVERIFIED');
+    require(job.model.id !== 'GPT-Image-2.5-Sunburst' || isImage(job), 'DAILY_PAGE_PARAMETERS_UNVERIFIED');
     if (job.model.profile !== 'candidate') {
       const profile = profiles[job.model.profile];
       require(job.model.id === profile.id && same(keys, profile.specs.map(spec => spec[0]).sort())
@@ -333,6 +353,28 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
     if (preparing) require(next.length === 0, 'DAILY_PAGE_HISTORY_CHANGED');
     return next;
   }
+  function resultRows(p,state) {
+    if (!state.imageOutput) return afterAnchor(p,state.job);
+    const ids=p.rows.map(row=>row.id),index=ids.indexOf(state.questionId);
+    require(ids.every(id=>MID.test(id)) && new Set(ids).size===ids.length && index>=0
+      && ids[index+1]===state.answerId,'DAILY_IMAGE_BINDING_CHANGED');
+    return p.rows.slice(index,index+2);
+  }
+  function checkedImages(state) {
+    require(isImage(state.job) && !state.intervened,'DAILY_IMAGE_BINDING_CHANGED');
+    const p=page(state,{observing:true}),rows=resultRows(p,state);
+    empty(p);currentNotices(p);
+    require(rows.length===2 && rows[0].id===state.questionId && rows[1].id===state.answerId
+      && rowRole(rows[0])==='user' && rowRole(rows[1])==='assistant'
+      && rows.every(row=>row.getAttribute('data-complete')==='true')
+      && display(bodyText(rows[0]))===display(state.job.question) && postedFiles(rows[0],state.job),
+      'DAILY_IMAGE_BINDING_CHANGED');
+    const names=classes(rows[1],'BotHeader_name__').filter(visible);
+    require(names.length===1 && names[0].textContent.trim()===state.job.model.label,'DAILY_PAGE_MODEL_CHANGED');
+    const media=inspectDailyImages(rows[1],visible);
+    require(media.ready && same(media.images,state.images),'DAILY_IMAGE_SOURCE_CHANGED');
+    return media;
+  }
   function empty(p) {
     const mirror = p.wrapper.getAttribute('data-replicated-value');
     require(p.input.value === '' && (!mirror || mirror === '') && p.cards.length === 0
@@ -562,7 +604,211 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
     return media;
   }
 
+  function observeSubmittedVideo(state, user, answer) {
+    const prior = state.videoMountWait;
+    require(!prior || (prior.questionId === user.id && prior.answerId === answer.id),
+      'DAILY_VIDEO_BINDING_CHANGED');
+    let media;
+    try { media = inspectDailyVideoResult(answer, visible); }
+    catch (error) {
+      // A completed answer can expose its attachment before mounting a player.
+      // The counts alone are not a recognized video result. Reveal this exact
+      // shell once and keep spaced observations eligible; elapsed polls cannot
+      // turn a slow mount into a failed generation. No source is exposed yet.
+      const code = 'DAILY_VIDEO_LAYOUT_PLAYER_A1_P0_V0_C0_S1_R0';
+      if (error.dailyCode !== code) throw error;
+      require(!state.video && state.phase !== 'COMPLETE'
+        && !answer.querySelector('source,audio,iframe,object,embed'), code);
+      const wait = prior ?? {questionId:user.id, answerId:answer.id, resolved:false};
+      state.videoMountWait = wait;
+      require(!wait.resolved, code);
+      if (!state.videoRevealed) {
+        const attachment = classes(answer, 'Attachments_videoAttachment__')[0];
+        require(typeof attachment.scrollIntoView === 'function', 'DAILY_VIDEO_LOAD_UNAVAILABLE');
+        state.videoRevealed = true;
+        own(() => attachment.scrollIntoView({block:'nearest', inline:'nearest'}));
+      }
+      return {ready:false};
+    }
+    if (prior) prior.resolved = true;
+    return media;
+  }
+
   return {
+    async recheckVideo(job, binding, deadline, generic = false, imageOutput = false) {
+      // A new, read-only document. It is never adopted as the submission
+      // document, and cannot select files, edit a draft or click a question.
+      try {
+        require(!active && !inspectionBusy, 'DAILY_PAGE_ALREADY_IN_USE');
+        const copy = jobCopy(job);
+        require(!imageOutput || generic && isImage(copy),'DAILY_IMAGE_BINDING_CHANGED');
+        require(win.navigator?.onLine !== false,'DAILY_RESULT_NETWORK_UNAVAILABLE');
+        require((generic || isVideo(copy)) && plain(binding) && Object.keys(binding).length === 3
+          && CHAT.test(binding.url) && MID.test(binding.question_id) && (MID.test(binding.answer_id) || generic && binding.answer_id === null)
+          && binding.question_id !== binding.answer_id && Number.isSafeInteger(deadline)
+          && Date.now() < deadline && deadline <= Date.now() + 65000, 'DAILY_VIDEO_RECHECK_INVALID');
+        const signature = JSON.stringify([copy, binding]);
+        require(!resultCheck || Boolean(resultCheck.imageOutput)===imageOutput,'DAILY_IMAGE_BINDING_CHANGED');
+        if (generic && resultCheck && resultCheck.answerId === null && binding.answer_id !== null
+          && same(resultCheck.job,copy) && resultCheck.chatUrl === binding.url && resultCheck.questionId === binding.question_id) {
+          resultCheck.answerId=binding.answer_id;resultCheck.signature=signature;
+        }
+        require(!resultCheck || resultCheck.signature === signature, 'DAILY_VIDEO_BINDING_CHANGED');
+        if (!resultCheck) {
+          resultCheck = {signature, job:copy, chatUrl:binding.url, questionId:binding.question_id,
+            answerId:binding.answer_id, phase:'RECHECK', clicked:true, recovery:true,
+            panelOpening:false, intervened:false,imageOutput};
+          for (const type of events) doc.addEventListener(type, recheckIntervention, true);
+        }
+        const state = resultCheck;
+        require(!state.intervened, 'DAILY_PAGE_USER_INTERVENTION');
+        if (!generic) require(!state.headAttempted, 'DAILY_VIDEO_LINK_ALREADY_ATTEMPTED');
+        const p = page(state, {observing:true}), rows = resultRows(p,state);
+        // A Stop control is allowed only as an incomplete observation. Empty
+        // composer/native input and exact posted references remain required.
+        empty({...p,busy:false}); currentNotices(p);
+        require(rows.length >= 1 && rows.length <= 2 && rows[0].id === binding.question_id
+          && rowRole(rows[0]) === 'user'
+          && (binding.answer_id === null || rows[1]?.id === binding.answer_id)
+          && rows[0].getAttribute('data-complete') === 'true'
+          && display(bodyText(rows[0])) === display(copy.question), 'DAILY_VIDEO_BINDING_CHANGED');
+        require(postedFiles(rows[0], copy), 'DAILY_PAGE_POSTED_FILES_MISSING');
+        if (!rows[1]) return {ok:true,read_only:true,complete:false,binding};
+        require(rowRole(rows[1]) === 'assistant' && MID.test(rows[1].id) && rows[1].id !== rows[0].id, 'DAILY_PAGE_ANSWER_ASSOCIATION_INVALID');
+        require(!list(rows[1],'button').some(node=>visible(node)&&node.getAttribute('aria-label')==='Retry'),
+          'DAILY_PAGE_UPSTREAM_FAILED');
+        const candidateBinding = {...binding,answer_id:rows[1].id};
+        const names = classes(rows[1], 'BotHeader_name__').filter(visible);
+        require(names.length <= 1 && (names.length === 0 && copy.model.profile === 'nano'
+          || names.length === 1 && names[0].textContent.trim() === copy.model.label), 'DAILY_PAGE_MODEL_CHANGED');
+        if (generic && binding.answer_id === null) return {ok:true,read_only:true,complete:false,binding:candidateBinding};
+        if (p.busy || rows[1].getAttribute('data-complete') !== 'true')
+          return {ok:true, read_only:true, complete:false};
+        if (generic && !isVideo(copy)) {
+          for (const label of [p.labels.copy,p.labels.follow]) {
+            const controls=list(rows[1],`button[aria-label="${label}"]`);
+            if(controls.length!==1||disabled(controls[0]))return {ok:true,read_only:true,complete:false,binding};
+          }
+          if (isImage(copy)) {
+            const media=inspectDailyImages(rows[1],visible);
+            require(!state.images || same(state.images,media.images),'DAILY_IMAGE_SOURCE_CHANGED');
+            if(media.ready)state.images=media.images;
+            return {ok:true,read_only:true,complete:media.ready,binding,result_type:'images',images:media.images};
+          }
+          const answer=bodyText(rows[1]);
+          return {ok:true,read_only:true,complete:Boolean(answer.trim()),binding,answer};
+        }
+        const media = observeSubmittedVideo(state, rows[0], rows[1]);
+        if (!media.ready) {
+          if (media.player && !state.videoRevealed) {
+            require(typeof media.player.scrollIntoView === 'function', 'DAILY_VIDEO_LOAD_UNAVAILABLE');
+            state.videoRevealed = true;
+            own(() => media.player.scrollIntoView({block:'nearest',inline:'nearest'}));
+          }
+          return {ok:true, read_only:true, complete:false};
+        }
+        const video = Object.fromEntries(['source','mime','width','height','duration'].map(key=>[key,media[key]]));
+        require(!state.video || same(state.video,video),'DAILY_VIDEO_SOURCE_CHANGED');
+        state.video = video;
+        if (generic && state.cachedLink && (state.cachedLink.available===false
+          || Date.now()-state.cachedLink.checked_at_ms>=0 && Date.now()-state.cachedLink.checked_at_ms<20000)) return state.cachedLink;
+        state.headAttempted = true;
+        const inspect = () => {
+          require(Date.now() < deadline, 'DAILY_VIDEO_RECHECK_EXPIRED');
+          require(!state.intervened, 'DAILY_PAGE_USER_INTERVENTION');
+          return checkedVideo(state);
+        };
+        const link = await inspectDailyVideoLink({window:win, inspect});
+        if (!generic) require(link.available === true, 'DAILY_VIDEO_RECHECK_LINK_UNAVAILABLE');
+        const result = {ok:true, read_only:true, complete:true, ...link, binding,
+          video:{mime:media.mime,width:media.width,height:media.height,duration:media.duration}};
+        if(generic){state.cachedLink=result;state.linkUnavailable=link.available===false;}
+        return result;
+      } catch (error) { return {ok:false, code:error.dailyCode ?? 'DAILY_VIDEO_RECHECK_FAILED'}; }
+    },
+    async resultImage(job,action,args) {
+      try {
+        const state=resultCheck;
+        require(state && same(state.job,jobCopy(job)) && isImage(state.job),'DAILY_IMAGE_BINDING_CHANGED');
+        if(action==='abort'){await state.imageDownload?.abort();return {ok:true};}
+        const media=checkedImages(state);
+        if(action==='retry'){
+          require(Number.isSafeInteger(args.position) && args.position>=0 && sameImage(args.image,media.images[args.position])
+            && (!state.imageDownload || ['FAILED','ENDED'].includes(state.imageDownload.state)), 'DAILY_IMAGE_READ_STILL_ACTIVE');
+          state.imageDownload=null;state.imageLinkPositions?.delete(args.position);
+          return {ok:true,read_only:true};
+        }
+        if(action==='open' || action==='link'){
+          require(Number.isSafeInteger(args.position) && args.position>=0 && args.position<media.images.length
+            && sameImage(args.image,media.images[args.position]),'DAILY_IMAGE_SOURCE_CHANGED');
+          if(action==='link'){
+            state.imageLinkPositions??=new Set();
+            require(!state.imageLinkPositions.has(args.position),'DAILY_IMAGE_LINK_ALREADY_ATTEMPTED');
+            state.imageLinkPositions.add(args.position);
+            const inspect=()=>({ready:true,...checkedImages(state).images[args.position]});
+            return {ok:true,proof:await inspectDailyImageLink({window:win,inspect})};
+          }
+          require(!state.imageDownload || state.imageDownload.state==='ENDED'
+            && args.position>state.imagePosition,'DAILY_IMAGE_DOWNLOAD_ALREADY_ATTEMPTED');
+          state.imagePosition=args.position;
+          state.imageDownload=new DailyImageDownload({window:win,inspect:()=>{
+            const checked=checkedImages(state);return {ready:true,...checked.images[state.imagePosition]};
+          }});
+          return {ok:true,...await state.imageDownload.open()};
+        }
+        require(action==='read' && state.imageDownload,'DAILY_IMAGE_DOWNLOAD_NOT_READY');
+        return {ok:true,...await state.imageDownload.next(args.offset)};
+      } catch(error){return {ok:false,code:error.dailyCode??'DAILY_IMAGE_DOWNLOAD_FAILED'};}
+    },
+    async resultVideo(job, action, offset) {
+      try {
+        const state=resultCheck;
+        require(state && same(state.job,jobCopy(job)), 'DAILY_VIDEO_BINDING_CHANGED');
+        if(action==='abort'){await state.videoDownload?.abort();return {ok:true};}
+        require(isVideo(state.job) && state.linkUnavailable===true
+          && state.video && !state.intervened, 'DAILY_VIDEO_BINDING_CHANGED');
+        if(action==='open'){
+          require(!state.videoDownload,'DAILY_VIDEO_DOWNLOAD_ALREADY_ATTEMPTED');
+          checkedVideo(state);
+          state.videoDownload=new DailyVideoDownload({window:win,inspect:()=>checkedVideo(state)});
+          return {ok:true,...await state.videoDownload.open()};
+        }
+        require(action==='read' && state.videoDownload,'DAILY_VIDEO_DOWNLOAD_NOT_READY');
+        return {ok:true,...await state.videoDownload.next(offset)};
+      } catch(error){return {ok:false,code:error.dailyCode??'DAILY_VIDEO_DOWNLOAD_FAILED'};}
+    },
+    async recheckClose(job, binding) {
+      try {
+        require(resultCheck && JSON.stringify(resultCheck.job) === JSON.stringify(jobCopy(job))
+          && resultCheck.chatUrl === binding.url && resultCheck.questionId === binding.question_id
+          && resultCheck.answerId === binding.answer_id, 'DAILY_VIDEO_BINDING_CHANGED');
+        require(!resultCheck.intervened, 'DAILY_PAGE_USER_INTERVENTION');
+        require(!resultCheck.videoDownload || ['ENDED','FAILED'].includes(resultCheck.videoDownload.state),
+          'DAILY_VIDEO_DOWNLOAD_ACTIVE');
+        require(!resultCheck.imageDownload || ['ENDED','FAILED'].includes(resultCheck.imageDownload.state),
+          'DAILY_IMAGE_DOWNLOAD_ACTIVE');
+        const p = page(resultCheck, {observing:true}), rows = resultRows(p,resultCheck);
+        empty({...p,busy:false}); currentNotices(p);
+        require(rows.length >= 1 && rows.length <= 2 && rows[0].id === binding.question_id
+          && (binding.answer_id === null || rows[1]?.id === binding.answer_id)
+          && rowRole(rows[0]) === 'user' && (!rows[1] || rowRole(rows[1]) === 'assistant')
+          && display(bodyText(rows[0])) === display(resultCheck.job.question)
+          && postedFiles(rows[0], resultCheck.job), 'DAILY_VIDEO_BINDING_CHANGED');
+        if (resultCheck.headAttempted) checkedVideo(resultCheck);
+        return {ok:true, read_only:true, close_safe:true};
+      } catch (error) { return {ok:false, code:error.dailyCode ?? 'DAILY_VIDEO_RECHECK_FAILED'}; }
+    },
+    async verifyVideoClose(job, binding) { return invoke(job, state => {
+      require(state.clicked && !state.videoDownload, 'DAILY_VIDEO_BINDING_CHANGED');
+      const p = page(state, {observing:true}), rows = afterAnchor(p, state.job);
+      empty({...p,busy:false}); currentNotices(p);
+      require(loc.href === binding.url && rows.length === 2 && rows[0].id === binding.question_id
+        && rows[1].id === binding.answer_id && rowRole(rows[0]) === 'user' && rowRole(rows[1]) === 'assistant'
+        && rows[0].getAttribute('data-complete') === 'true'
+        && display(bodyText(rows[0])) === display(state.job.question)
+        && postedFiles(rows[0], state.job), 'DAILY_VIDEO_BINDING_CHANGED');
+      return {ok:true, close_safe:true, page_cleanup_verified:false};
+    }); },
     async recoverVideo(job, binding, linkOnly = false) {
       try {
         require(!active && !inspectionBusy, 'DAILY_PAGE_ALREADY_IN_USE');
@@ -771,7 +1017,7 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
     }); },
     async ready(job) { return invoke(job, state => readyState(state)); },
     async verifyParameters(job) { return invoke(job, state => {
-      require(isVideo(state.job) && state.job.files.length > 0
+      require((isVideo(state.job) || isImage(state.job)) && state.job.files.length > 0
         && ['READY', 'REFERENCE_PARAM_OPENING', 'REFERENCE_PARAM_CLOSING'].includes(state.phase),
       'DAILY_PAGE_NOT_PREPARED');
       if (state.phase === 'READY') {
@@ -812,7 +1058,7 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
     }); },
     async submit(job) { return invoke(job, state => {
       require(state.phase === 'READY' && !state.clicked, 'DAILY_PAGE_SUBMIT_ALREADY_ATTEMPTED');
-      require(!isVideo(state.job) || !state.job.files.length || state.referenceParametersVerified,
+      require(!(isVideo(state.job) || isImage(state.job)) || !state.job.files.length || state.referenceParametersVerified,
         'DAILY_PAGE_REFERENCE_PARAMETERS_UNVERIFIED');
       const ready = readyState(state);
       if (!ready.ready) return {...ready, clicked: false};
@@ -824,6 +1070,7 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
       return {ok: true, code: 'DAILY_PAGE_CLICKED', clicked: true};
     }); },
     async observe(job) { return invoke(job, state => {
+      require(win.navigator?.onLine !== false,'DAILY_RESULT_NETWORK_UNAVAILABLE');
       require(state.clicked, 'DAILY_PAGE_NO_SUBMIT_INTENT');
       const p = page(state, {observing: true}), rows = afterAnchor(p, state.job);
       if (!rows.length) return {ok: true, code: 'DAILY_PAGE_PENDING', submitted: false, complete: false};
@@ -845,6 +1092,8 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
       const proof = {ok: true, code: 'DAILY_PAGE_SUBMITTED', submitted: true, complete: false,
         chat_url: state.chatUrl, question_id: user.id};
       const answer = rows[1];
+      require(!answer || !list(answer,'button').some(node=>visible(node)&&node.getAttribute('aria-label')==='Retry'),
+        'DAILY_PAGE_UPSTREAM_FAILED');
       let filesMatch;
       try { filesMatch = postedFiles(user, state.job); }
       catch (error) { return {...proof, ok: false, code: error.dailyCode ?? 'DAILY_PAGE_POSTED_FILES_UNVERIFIED'}; }
@@ -853,7 +1102,18 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
           ? {...proof, ok: false, code: 'DAILY_PAGE_POSTED_FILES_MISSING'}
           : {...proof, pending_reason: 'posted_files_unconfirmed'};
       }
-      if (!answer || answer.getAttribute('data-complete') !== 'true' || p.busy) return proof;
+      if (!answer || answer.getAttribute('data-complete') !== 'true' || p.busy) {
+        if (answer) {
+          require(rowRole(answer) === 'assistant' && answer.id !== user.id, 'DAILY_PAGE_ANSWER_ASSOCIATION_INVALID');
+          const names = classes(answer, 'BotHeader_name__').filter(visible);
+          require(names.length <= 1 && (names.length === 0 && state.job.model.profile === 'nano'
+            || names.length === 1 && names[0].textContent.trim() === state.job.model.label), 'DAILY_PAGE_MODEL_CHANGED');
+          // A candidate for cross-document observation, not canonical stored
+          // submission evidence. The worker requires a sustained same pair.
+          return {...proof, pending_reason:isVideo(state.job)?'video_generating':'generating', pending_answer_id:answer.id};
+        }
+        return proof;
+      }
       require(rowRole(answer) === 'assistant' && answer.id !== user.id, 'DAILY_PAGE_ANSWER_ASSOCIATION_INVALID');
       const names = classes(answer, 'BotHeader_name__').filter(visible);
       require(names.length <= 1 && (names.length === 0 || names[0].textContent.trim() === state.job.model.label)
@@ -863,7 +1123,7 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
         if (controls.length !== 1 || disabled(controls[0])) return proof;
       }
       if (isVideo(state.job)) {
-        const media = inspectDailyVideoResult(answer, visible);
+        const media = observeSubmittedVideo(state, user, answer);
         if (!media.ready) {
           // The observed player is lazy-loaded on entering the viewport. This
           // scroll reveals only the bound result; it does not play or resend.
@@ -882,6 +1142,14 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
         // The resource URL never crosses into Native or a caller-supplied fetch.
         return {...proof, code: 'DAILY_PAGE_COMPLETE', complete: true, answer_id: answer.id,
           result_type: 'video', video: {mime: media.mime, width: media.width, height: media.height, duration: media.duration}};
+      }
+      if (isImage(state.job)) {
+        const media = inspectDailyImages(answer,visible);
+        if (!media.ready) return {...proof,pending_reason:'images_loading'};
+        require(!state.images || same(state.images,media.images), 'DAILY_IMAGE_SOURCE_CHANGED');
+        require(!state.answerId || state.answerId === answer.id, 'DAILY_PAGE_ANSWER_CHANGED');
+        state.images=media.images;state.questionId=user.id;state.answerId=answer.id;state.phase='COMPLETE';
+        return {...proof,code:'DAILY_PAGE_COMPLETE',complete:true,answer_id:answer.id,result_type:'images',images:media.images};
       }
       const body = bodyText(answer);
       if (!body.trim()) return proof;

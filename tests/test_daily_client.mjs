@@ -2,15 +2,23 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {DailyNativeClient} from '../extension/daily-client.mjs';
 
+test('hello identifies the updated result-reader implementation',async()=>{
+  const f=fixture();await f.client.open();
+  assert.equal(f.requests[0].image_capability,'daily-image-browser-v3');
+  f.client.disconnect();
+});
+
 function fixture({file=false,failAt=null,disconnectAt=null,reconnect=false,dirty=null,observeError=false,
   optimistic=false,failState='NEEDS_REVIEW',cleanupError=null,video=false,badVideoAck=null,link=false,linkRecovery=null,
-  headless=false}={}) {
+  headless=false,recheck=null,delayMs=0,networkUntil=0,images=false,imageBrowser=false}={}) {
   const requests=[],actions=[],trace=[],tabUpdates=[],tabRemovals=[],windowCreates=[],storage={},
     sessionStorage={dailyOwnedTab:{id:7},dailyOwnedWindow:{id:4,tab_id:7}};
   let listener,onDisconnect,now=0,offered=false,frame=0,intents=0,observations=0;
+  let imageReady=dirty?.result_wait?.state==='DELIVERING',imageCount=0;
   let loginResult={ok:true,code:'HEADLESS_LOGIN_UI_READY'};
-  const mid=video?'Gemini-Omni-1.1-Flash':'GPT-5.4-Nano',entry='https://poe.com/'+mid;
-  const job={task_id:'a'.repeat(32),session_id:'b'.repeat(32),model:{id:mid,url:entry,profile:video?'omni-video-v1':'nano'},
+  const mid=video?'Gemini-Omni-1.1-Flash':images?'GPT-Image-2.5-Sunburst':'GPT-5.4-Nano',entry='https://poe.com/'+mid;
+  const imageResults=[1,2].map(i=>({source_url:`https://pfst.cf2.poecdn.net/base/image/${String(i).padStart(64,'0')}?w=1024&h=1024&pmaid=12345`,width:1024,height:1024}));
+  const job={task_id:'a'.repeat(32),session_id:'b'.repeat(32),model:{id:mid,url:entry,profile:video?'omni-video-v1':images?'sunburst-image-v1':'nano'},
     target_url:entry,last_question_id:null,last_answer_id:null,question:'synthetic question',parameters:{verbosity:'low'},
     files:file?[{file_id:'f'.repeat(32),name:'x.bin',mime:'x/custom',actual_size:0,declared_size:0,complete:true}]:[]};
   let tabs=[{id:7,windowId:4,url:entry,status:'complete',incognito:false}];storage.dailyTabId=7;
@@ -21,6 +29,7 @@ function fixture({file=false,failAt=null,disconnectAt=null,reconnect=false,dirty
       if (message.action===disconnectAt) {queueMicrotask(onDisconnect);return;}
       let values={};
       if(message.action==='hello')values={session:'c'.repeat(32),run_id:'d'.repeat(32),dirty,link_recovery:linkRecovery,
+        result_wait_available:true,image_browser_available:imageBrowser,
         ...(headless?{headless_required:true}:{})};
       if(message.action==='peek')values={work_pending:!offered};
       if(message.action==='login_begin')values={check_id:'9'.repeat(32)};
@@ -31,11 +40,35 @@ function fixture({file=false,failAt=null,disconnectAt=null,reconnect=false,dirty
       if(message.action==='prepared')values={prepared:true};
       if(message.action==='intent')values={permit:reconnect&&++intents===1?null:'e'.repeat(32)};
       if(message.action==='submitted')values={submitted:true};
+      if(message.action==='wait_open')values={waiting:true};
+      if(message.action==='wait_update')values={waiting:true,binding:message.binding};
+      if(message.action==='wait_reader')values={reader_phase:message.event==='create'?'CREATING':message.event==='refresh'?'REFRESHING':'BOUND'};
+      if(message.action==='wait_complete'){values={complete:true};imageReady=true;}
+      if(message.action==='wait_delivery')values={delivery_state:recheck==='delivery-unknown'?'UNKNOWN':imageBrowser&&imageCount<2?'PENDING':'SENT'};
+      if(message.action==='image_poll')values={image_read:imageReady&&imageCount<2?{
+        transfer_id:String(imageCount+1).repeat(32),job,binding:{url:'https://poe.com/chat/abcdef1234',question_id:'message-100',answer_id:'message-101'},
+        position:imageCount,image:imageResults[imageCount],delivery:imageCount===0?'link':'file',borrowed:true,reader:message.reader}:null};
+      if(message.action==='image_link')values={read_file:false};
+      if(message.action==='image_begin')values={started:true};
+      if(message.action==='image_chunk')values={received_bytes:message.offset+Buffer.from(message.data,'base64').length};
+      if(message.action==='image_end')values={complete:true};
+      if(message.action==='image_release'){imageCount++;values={released:true};}
+      if(message.action==='wait_release')values={released:true,page_cleanup_verified:false};
+      if(message.action==='wait_video_begin')values={transfer_id:'f'.repeat(32)};
+      if(message.action==='wait_video_chunk')values={received_bytes:message.offset+Buffer.from(message.data,'base64').length};
+      if(message.action==='wait_video_end')values={complete:true};
       if(message.action==='complete')values={complete:true};
+      if(message.action==='images_complete')values={complete:true,result_type:'images'};
       if(message.action==='video_begin')values={transfer_id:badVideoAck==='video_begin'?'invalid':'f'.repeat(32)};
       if(message.action==='video_recover')values={transfer_id:message.transfer_id,read_only:true};
       if(message.action==='video_link_recover')values={transfer_id:message.transfer_id,read_only:true};
       if(message.action==='video_link')values={complete:true,result_type:'video_link'};
+      if(message.action==='video_recheck_begin')values={check_id:'1'.repeat(32),deadline_ms:now+65000};
+      if(message.action==='video_recheck_bind')values={bound:true};
+      if(message.action==='video_recheck_incomplete')values={closed:true};
+      if(message.action==='video_recheck_complete')values={complete:true};
+      if(message.action==='video_recheck_status')values={delivery_state:recheck==='delivery-unknown'?'UNKNOWN':'SENT'};
+      if(message.action==='video_recheck_release')values={released:true,page_cleanup_verified:false};
       if(message.action==='video_chunk')values={received_bytes:message.offset+Buffer.from(message.data,'base64').length
         +(badVideoAck==='video_chunk'?1:0)};
       if(message.action==='video_end')values={complete:badVideoAck!=='video_end'};
@@ -48,7 +81,7 @@ function fixture({file=false,failAt=null,disconnectAt=null,reconnect=false,dirty
       session:{get:async key=>({[key]:sessionStorage[key]}),set:async values=>Object.assign(sessionStorage,values),remove:async key=>{delete sessionStorage[key];}}},
     scripting:{executeScript:async()=>[{frameId:0,documentId:'Chrome-document-id',result:{present:true,task_id:job.task_id}}]},
     windows:{update:async()=>assert.fail('daily service must not restore or focus a browser window'),
-      getAll:async()=>[{id:4,type:'normal'}],
+      getAll:async()=>recheck&&tabs.length===0?[]:[{id:4,type:'normal'}],
       get:async id=>({id,type:'normal',incognito:false,state:'minimized',focused:false,tabs:tabs.filter(t=>t.windowId===id)}),
       create:async values=>{
         windowCreates.push(values);
@@ -58,7 +91,7 @@ function fixture({file=false,failAt=null,disconnectAt=null,reconnect=false,dirty
       }},
     tabs:{query:async()=>tabs,get:async id=>tabs.find(t=>t.id===id),update:async(id,values)=>{tabUpdates.push({id,...values});return Object.assign(tabs.find(t=>t.id===id),values);},
       create:async values=>{const tab={id:8,status:'complete',...values};tabs.push(tab);return tab;},
-      remove:async id=>{tabRemovals.push(id);tabs=tabs.filter(t=>t.id!==id);}}};
+      remove:async id=>{tabRemovals.push(id);if(recheck==='original-close-unknown')throw new Error('lost close');tabs=tabs.filter(t=>t.id!==id);}}};
   const page=async(action,args,client)=>{
     actions.push(action);client.documentId='Chrome-document-id';
     trace.push('page:'+action);
@@ -67,12 +100,16 @@ function fixture({file=false,failAt=null,disconnectAt=null,reconnect=false,dirty
     if(action==='prepare')return {ok:true,prepared:true,parameters:job.parameters};
     if(action==='verify_parameters')return {ok:true,verified:true,parameters:job.parameters};
     if(action==='ready')return {ok:true,ready:true};
+    if(action==='verify_video_close'||action==='verify_result_close')return {ok:true,close_safe:true,page_cleanup_verified:false};
+    if(action==='observe'&&recheck==='late'&&now<585000)return {ok:true,submitted:false,complete:false};
+    if(action==='observe'&&recheck&&!(recheck==='incomplete'&&now>=301000))return {ok:true,submitted:true,complete:false,
+      chat_url:'https://poe.com/chat/abcdef1234',question_id:'message-100',pending_answer_id:'message-101',pending_reason:'video_generating'};
     if(action==='observe'&&optimistic&&++observations===1)return {ok:true,submitted:true,complete:false,
       chat_url:'https://poe.com/chat/abcdef1234',question_id:'message-315133743'};
     if(action==='observe')return {ok:!observeError,code:observeError?'POE_POSTED_FILES_CHANGED':undefined,
       submitted:true,complete:!observeError,chat_url:'https://poe.com/chat/abcdef1234',
       question_id:'message-100',answer_id:'message-101',...(video?{result_type:'video',
-        video:{mime:'video/mp4',width:640,height:360,duration:3.008}}:{answer:'correct'})};
+        video:{mime:'video/mp4',width:640,height:360,duration:3.008}}:images?{result_type:'images',images:imageResults}:{answer:'correct'})};
     if(action==='video_open')return {ok:true,declared_size:null};
     if(action==='video_link')return {ok:true,available:link,...(link?{
       url:'https://pfst.cf2.poecdn.net/base/video/synthetic-result',checked_at_ms:Date.now()}: {})};
@@ -85,11 +122,90 @@ function fixture({file=false,failAt=null,disconnectAt=null,reconnect=false,dirty
     return {ok:true};
   };
   const makeClient=()=>new DailyNativeClient({chromeAPI:chrome,connect:()=>port,page,clock:()=>now,pause:async ms=>{now+=ms;},
-    headless,loginCheck:async()=>{trace.push('login:checked');return loginResult;}});
+    headless,loginCheck:async()=>{trace.push('login:checked');return loginResult;},
+    ...(recheck?{resultCheck:options=>({
+      reader:options.reader??{tab_id:8,window_id:9,document_id:'new-read-only-document'},
+      open:async()=>{trace.push('reader:open');if(recheck==='create-unknown')throw new Error('creation unknown');
+        return {tab_id:8,window_id:9,document_id:'new-read-only-document'};},
+      prepareRefresh:async()=>{trace.push('reader:refresh-safe');},
+      refresh:async()=>({tab_id:8,window_id:9,document_id:'refreshed-'+now}),
+      inspect:async()=>{trace.push('reader:inspect');
+        if(now<networkUntil)throw Object.assign(new Error('offline'),{code:'DAILY_RESULT_NETWORK_UNAVAILABLE'});
+        if(now<delayMs||recheck==='incomplete'&&now<301000)return {ok:true,read_only:true,complete:false};
+        return {ok:true,read_only:true,complete:true,available:recheck!=='file',binding:{url:'https://poe.com/chat/abcdef1234',question_id:'message-100',answer_id:'message-101'},answer:'correct',url:'https://pfst.cf2.poecdn.net/base/video/synthetic-result',checked_at_ms:Date.now(),
+          video:{mime:'video/mp4',width:640,height:360,duration:10.02},...(images?{result_type:'images',images:imageResults}:{})};},
+      close:async()=>{trace.push('reader:close');if(recheck==='reader-close-unknown')throw new Error('close unknown');},
+      call:async(action,args)=>{
+        trace.push('reader:'+action);
+        if(action==='result_image_link')return {ok:true,proof:{available:true,source_url:imageResults[0].source_url,mime:'image/webp',checked_at_ms:now}};
+        if(action==='result_image_open')return {ok:true,mime:'image/webp',declared_size:3};
+        return ['result_video_read','result_image_read'].includes(action)?args.offset===0?{ok:true,done:false,offset:0,size:3,data:'YWJj'}:
+          {ok:true,done:true,size:3}:{ok:true};
+      },
+    })}:{})});
   const client=makeClient();
   return {client,makeClient,setDirty:value=>{dirty=value;},setLinkRecovery:value=>{linkRecovery=value;},
-    setLogin:value=>{loginResult=value;},requests,actions,trace,job,chrome,sessionStorage,tabUpdates,tabRemovals,windowCreates};
+    setLogin:value=>{loginResult=value;},requests,actions,trace,job,chrome,sessionStorage,tabUpdates,tabRemovals,windowCreates,getNow:()=>now};
 }
+
+test('image completion sends all bound sources through the image protocol once, never the text or video result protocol',async()=>{
+  const f=fixture({images:true,file:true});await f.client.open();await f.client.step();
+  assert.equal(f.client.completed,1,f.client.code);
+  const messages=f.requests.filter(r=>r.action==='images_complete');
+  assert.equal(messages.length,1);assert.equal(messages[0].images.length,2);
+  assert.equal(f.requests.some(r=>['complete','video_begin','video_link'].includes(r.action)),false);
+  assert.equal(f.actions.filter(x=>x==='submit').length,1);
+  f.client.disconnect();
+});
+
+test('image reader persists image proofs and waits for unique delivery before closing both pages',async()=>{
+  const f=fixture({images:true,recheck:'success'});await f.client.open();await f.client.step();
+  assert.equal(f.client.completed,1,f.client.code);
+  const proof=f.requests.find(r=>r.action==='wait_complete').proof;
+  assert.deepEqual(Object.keys(proof).sort(),['binding','images']);assert.equal(proof.images.length,2);
+  assert.ok(f.trace.indexOf('ack:wait_delivery')<f.trace.indexOf('reader:close'));
+  assert.equal(f.actions.filter(x=>x==='submit').length,1);f.client.disconnect();
+});
+
+test('image browser transport uses the existing wait reader for serial link and file delivery',async()=>{
+  const f=fixture({images:true,recheck:'success',imageBrowser:true});await f.client.open();await f.client.step();
+  assert.equal(f.client.completed,1,f.client.code);
+  assert.equal(f.requests.filter(x=>x.action==='wait_complete').length,1);
+  assert.equal(f.requests.filter(x=>x.action==='image_release').length,2);
+  assert.ok(f.requests.filter(x=>x.action==='image_release').every(x=>x.closed===false));
+  assert.equal(f.trace.filter(x=>x==='reader:result_image_link').length,1);
+  assert.equal(f.trace.filter(x=>x==='reader:result_image_open').length,1);
+  assert.equal(f.trace.filter(x=>x==='reader:open').length,1);
+  assert.equal(f.trace.filter(x=>x==='reader:close').length,1);
+  assert.ok(f.trace.lastIndexOf('ack:image_release')<f.trace.indexOf('reader:close'));
+  assert.equal(f.actions.filter(x=>x==='submit').length,1);f.client.disconnect();
+});
+
+test('committed image delivery reconnects with the same pair and does not repeat completion or submission',async()=>{
+  const f=fixture({images:true,recheck:'success',imageBrowser:true});
+  const binding={url:'https://poe.com/chat/abcdef1234',question_id:'message-100',answer_id:'message-101'};
+  const images=[1,2].map(i=>({source_url:`https://pfst.cf2.poecdn.net/base/image/${String(i).padStart(64,'0')}?w=1024&h=1024&pmaid=12345`,width:1024,height:1024}));
+  (await f.chrome.tabs.get(7)).url=binding.url;
+  // A fresh client receives the durable DELIVERING record from hello.
+  f.setDirty({task_id:f.job.task_id,task_state:'SUCCEEDED',tab_id:7,document_id:'Chrome-document-id',
+    result_wait:{state:'DELIVERING',job:f.job,binding,proof:{binding,images},
+      reader:{window_id:9,tab_id:8,document_id:'new-read-only-document'},original:{tab_id:7,document_id:'Chrome-document-id'}}});
+  const request=f.client.request.bind(f.client);
+  f.client.request=async(action,fields)=>{
+    const result=await request(action,fields);
+    // The live backend resumes these two output records after hello.
+    if(action==='image_poll'&&!result.image_read){
+      const i=f.requests.filter(x=>x.action==='image_release').length;
+      if(i<2)result.image_read={transfer_id:String(i+1).repeat(32),job:f.job,binding,position:i,image:images[i],
+        delivery:i===0?'link':'file',borrowed:true,reader:fields.reader};
+    }
+    return result;
+  };
+  await f.client.open();assert.equal(f.client.completed,1,f.client.code);
+  assert.equal(f.requests.some(x=>['wait_complete','intent','complete','images_complete'].includes(x.action)),false);
+  assert.equal(f.actions.includes('submit'),false);assert.equal(f.requests.filter(x=>x.action==='image_release').length,2);
+  assert.equal(f.trace.includes('reader:open'),false);f.client.disconnect();
+});
 
 test('headless checks login before claim and never creates new login pages during idle polling',async()=>{
   const f=fixture({headless:true,file:true});
@@ -103,6 +219,84 @@ test('headless checks login before claim and never creates new login pages durin
   assert.equal(f.trace.filter(x=>x==='login:checked').length,2);
   assert.equal(f.actions.filter(x=>x==='submit').length,1);
   f.client.disconnect();
+});
+
+test('stale original result is read once in a distinct document and closed only after original reply SENT',async()=>{
+  const f=fixture({video:true,recheck:'success'});await f.client.open();await f.client.step();
+  assert.equal(f.client.code,'DAILY_READY');assert.equal(f.client.completed,1);
+  assert.equal(f.actions.filter(a=>a==='submit').length,1);
+  assert.equal(f.requests.filter(r=>r.action==='wait_reader'&&r.event==='create').length,1);
+  assert.equal(f.requests.some(r=>['submitted','video_begin','video_link','cleaned'].includes(r.action)),false);
+  assert.ok(f.trace.indexOf('ack:wait_complete')<f.trace.indexOf('reader:close'));
+  assert.deepEqual(f.tabRemovals,[7]);assert.equal(f.sessionStorage.dailyOwnedTab,undefined);f.client.disconnect();
+});
+
+test('every model and attachments continue beyond 600 and 1800 seconds with backoff and one reader',async()=>{
+  for(const profile of ['nano','claude-fable-v1','gemini-flash-v1','grok-v1','muse-v1','omni-video-v1','omni-video-v2',
+    'grok-47-v1','astra-v1','claude-opus-v1','sunburst-image-v1']){
+    const f=fixture({video:profile.startsWith('omni'),images:profile==='sunburst-image-v1',file:true,recheck:'long',delayMs:3700000});
+    f.job.model.profile=profile;
+    await f.client.open();await f.client.step();
+    assert.equal(f.client.completed,1,profile);assert.ok(f.getNow()>3700000);
+    assert.equal(f.actions.filter(a=>a==='submit').length,1);
+    assert.equal(f.requests.filter(r=>r.action==='wait_complete').length,1);
+    assert.equal(f.requests.filter(r=>r.action==='wait_reader'&&r.event==='create').length,1);
+    assert.ok(f.trace.filter(a=>a==='reader:inspect').length<200);
+    assert.ok(f.requests.filter(r=>r.action==='ping').length>1000);
+    f.client.disconnect();
+  }
+});
+
+test('a stale-page video without a usable link streams the original reader result once',async()=>{
+  const f=fixture({video:true,recheck:'file'});await f.client.open();await f.client.step();
+  assert.equal(f.client.completed,1);assert.equal(f.actions.filter(a=>a==='submit').length,1);
+  assert.equal(f.requests.filter(r=>r.action==='wait_video_begin').length,1);
+  assert.equal(f.requests.filter(r=>r.action==='wait_video_chunk').length,1);
+  assert.equal(f.requests.filter(r=>r.action==='wait_video_end').length,1);
+  assert.equal(f.requests.some(r=>r.action==='wait_complete'),false);
+  assert.ok(f.trace.indexOf('ack:wait_video_end')<f.trace.indexOf('reader:close'));f.client.disconnect();
+});
+
+test('a reader loading its app waits, while explicit upstream failure ends only the current task',async()=>{
+  for(const code of ['DAILY_PAGE_LOADING','DAILY_PAGE_UPSTREAM_FAILED']){
+    const f=fixture({recheck:'success'}),factory=f.client.resultCheck;let reads=0;
+    f.client.resultCheck=options=>{const checker=factory(options),inspect=checker.inspect;
+      checker.inspect=async()=>{if(reads++<2)throw Object.assign(new Error(code),{code});return inspect();};return checker;};
+    await f.client.open();await f.client.step();
+    assert.equal(f.actions.filter(a=>a==='submit').length,1);
+    assert.equal(f.client.completed,code==='DAILY_PAGE_LOADING'?1:0);
+    assert.equal(f.requests.filter(r=>r.action==='fail').length,code==='DAILY_PAGE_LOADING'?0:1);f.client.disconnect();
+  }
+});
+
+test('temporary page network failures wait and resume original result only',async()=>{
+  const f=fixture({recheck:'network',networkUntil:900000});await f.client.open();await f.client.step();
+  assert.equal(f.client.completed,1);assert.ok(f.getNow()>=900000);
+  assert.ok(f.requests.some(r=>r.action==='wait_update'&&r.state==='NETWORK'));
+  assert.equal(f.actions.filter(a=>a==='submit').length,1);f.client.disconnect();
+});
+
+test('unknown creation, receipt or close never releases or repeats a question',async()=>{
+  for(const recheck of ['create-unknown','delivery-unknown','reader-close-unknown','original-close-unknown']){
+    const f=fixture({video:true,recheck,failState:recheck==='create-unknown'?'NEEDS_REVIEW':'SUCCEEDED'});
+    await f.client.open();await f.client.step();
+    assert.equal(f.client.running,false,recheck);assert.equal(f.client.completed,0,recheck);
+    assert.equal(f.actions.filter(a=>a==='submit').length,1);
+    assert.equal(f.requests.some(r=>['wait_release','cleaned'].includes(r.action)),false);
+  }
+});
+
+test('lost result completion acknowledgement cannot repeat an answer or close resources',async()=>{
+  const f=fixture({video:true,recheck:'success',disconnectAt:'wait_complete'});
+  await f.client.open();await f.client.step();assert.equal(f.client.running,false);
+  assert.deepEqual(f.tabRemovals,[]);assert.equal(f.requests.filter(r=>r.action==='wait_complete').length,1);
+  assert.equal(f.trace.includes('reader:close'),false);
+});
+
+test('late verified submission does not acquire a new total answer deadline',async()=>{
+  const f=fixture({video:true,recheck:'late',delayMs:1900000});await f.client.open();await f.client.step();
+  assert.equal(f.client.completed,1);assert.ok(f.getNow()>1900000);
+  assert.equal(f.actions.filter(a=>a==='submit').length,1);f.client.disconnect();
 });
 
 test('failed headless login preserves unclaimed work without touching task pages or submitting',async()=>{
@@ -409,7 +603,7 @@ test('plain answers cannot be treated as video files and video cannot be deliver
 test('daily text commits intent before one click, answer before cleanup, then next poll',async()=>{
   const f=fixture();await f.client.open();await f.client.step();
   assert.equal(f.actions.filter(a=>a==='submit').length,1);
-  assert.deepEqual(f.requests.map(x=>x.action),['hello','poll','bind','prepared','intent','ping','ping','submitted','complete','cleaned']);
+  assert.deepEqual(f.requests.map(x=>x.action),['hello','poll','bind','prepared','intent','wait_open','wait_update','ping','wait_update','ping','wait_update','complete','cleaned']);
   assert.equal(f.client.completed,1);assert.equal(f.client.job,null);
   await f.client.step();assert.equal(f.requests.at(-1).action,'poll');f.client.disconnect();
 });
@@ -421,8 +615,8 @@ test('file frames acknowledged individually and complete before file selection',
 });
 test('Native binds only the stable completed answer IDs, never an optimistic question ID',async()=>{
   const f=fixture({optimistic:true});await f.client.open();await f.client.step();
-  const submissions=f.requests.filter(x=>x.action==='submitted');assert.equal(submissions.length,1);
-  assert.equal(submissions[0].question_id,'message-100');assert.equal(f.client.completed,1);f.client.disconnect();
+  const submissions=f.requests.filter(x=>x.action==='wait_update'&&x.binding);assert.equal(submissions.length,1);
+  assert.equal(submissions[0].binding.question_id,'message-100');assert.equal(f.client.completed,1);f.client.disconnect();
 });
 test('lost intent acknowledgement never clicks or replays the request',async()=>{
   const f=fixture({disconnectAt:'intent'});await f.client.open();await f.client.step();

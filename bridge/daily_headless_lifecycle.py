@@ -95,6 +95,10 @@ class HeadlessLifecycle:
             bound=(browser.get('binding_id')==config['binding_id']
                    and browser.get('launch_id')==launch.get('launch_id')
                    and browser.get('browser_pid')==launch.get('pid'))
+            if bound and browser.get('state') == 'DISCONNECTED':
+                from .daily_headless_recovery import consume_restart
+                if consume_restart(self.store, config, launch, browser):
+                    return self._start(config, 'headless', launch)
             if (bound and browser.get('state')=='DISCONNECTED' and browser.get('clean_disconnect') is True
                     and launch.get('logon_id') and launch['logon_id']!=self.identity()):
                 # A new Windows login may restart a previously connected,

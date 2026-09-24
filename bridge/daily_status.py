@@ -11,8 +11,9 @@ def stop_requested(connection, run_id):
     return type(value) is dict and value.get('run_id')==run_id and value.get('requested') is True
 
 
-def request_stop(store, *, review_task_id=None):
+def request_stop(store, *, review_task_id=None, lost_document_task_id=None):
     """Stop only the current idle daily run; never kill a process or a question."""
+    require(review_task_id is None or lost_document_task_id is None, 'DAILY_STOP_REVIEW_CONFLICT')
     with store.transaction() as c:
         row=c.execute("SELECT value FROM runtime_health WHERE key='daily_gateway'").fetchone()
         value=json.loads(row[0]) if row else {}
@@ -22,6 +23,14 @@ def request_stop(store, *, review_task_id=None):
                 and type(value.get('heartbeat')) in (int,float)
                 and 0<=time.time()-value['heartbeat']<8,'DAILY_GATEWAY_NOT_READY')
         dirty = c.execute("SELECT task_id FROM daily_executor WHERE clean=0").fetchone()
+        from .daily_answer_wait import resumable
+        waiting = dirty is not None and resumable(c,dirty['task_id'])
+        if lost_document_task_id is not None:
+            from pathlib import Path
+            from .lock import ProcessLock
+            from .daily_headless_recovery import context
+            with ProcessLock(Path(store.path).resolve().parent/'daily-headless-lifecycle.lock'):
+                context(store,c,lost_document_task_id)
         if review_task_id is not None:
             from .daily_video_recovery import context
             require(dirty and dirty['task_id']==review_task_id, 'DAILY_VIDEO_RECOVERY_EXECUTOR_CHANGED')
@@ -30,14 +39,17 @@ def request_stop(store, *, review_task_id=None):
                              (review_task_id,)).fetchone()
             require(result and result['state']=='CLEANED' and result['local_ref'] is None
                     and result['file_key'] is None and result['outbox_id'] is None, 'DAILY_SERVICE_BUSY')
-        require(c.execute("SELECT 1 FROM tasks WHERE state='RUNNING'").fetchone() is None
-                and (dirty is None or review_task_id is not None)
+        require((c.execute("SELECT 1 FROM tasks WHERE state='RUNNING'").fetchone() is None or waiting
+                 and c.execute("SELECT 1 FROM tasks WHERE state='RUNNING' AND id!=?",(dirty['task_id'],)).fetchone() is None)
+                and (dirty is None or waiting or review_task_id is not None or lost_document_task_id is not None)
                 and c.execute("SELECT 1 FROM daily_files WHERE state='DOWNLOADING'").fetchone() is None
                 and c.execute("SELECT 1 FROM outbox o JOIN daily_outbox d ON d.id=o.id WHERE o.state='SENDING'").fetchone() is None,
                 'DAILY_SERVICE_BUSY')
         if c.execute("SELECT 1 FROM meta WHERE key='daily_video_results_schema' AND value='1'").fetchone():
             require(c.execute("SELECT 1 FROM daily_video_results WHERE state IN ('RECEIVING','UPLOADING','CLEANING','RECOVERY_RECEIVING')").fetchone() is None,
                     'DAILY_SERVICE_BUSY')
+        if c.execute("SELECT 1 FROM meta WHERE key='daily_image_results_schema' AND value='1'").fetchone():
+            require(not c.execute("SELECT 1 FROM daily_image_deliveries WHERE state='UPLOADING'").fetchone(), 'DAILY_SERVICE_BUSY')
         c.execute("INSERT OR REPLACE INTO runtime_health VALUES('daily_stop',?)",
                   (encoded({'run_id':value['run_id'],'requested':True}),))
         return {'ok':True,'code':'DAILY_SERVICE_STOP_REQUESTED','run_id':value['run_id']}

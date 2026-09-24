@@ -150,8 +150,16 @@ class ThreadTransport:
         self.client = client
 
     def upload_video(self, source, name):
-        from lark_oapi.api.im.v1 import CreateFileRequest, CreateFileRequestBody
         require(re.fullmatch(r'Poe-[0-9a-f]{12}\.mp4', name) is not None, 'FEISHU_FILE_NAME_INVALID')
+        return self._upload_result_file(source, name)
+
+    def upload_image(self, source, name):
+        require(re.fullmatch(r'Poe-[0-9a-f]{12}-[1-9][0-9]*\.(?:png|jpg|webp|gif|avif)', name) is not None,
+                'FEISHU_FILE_NAME_INVALID')
+        return self._upload_result_file(source, name)
+
+    def _upload_result_file(self, source, name):
+        from lark_oapi.api.im.v1 import CreateFileRequest, CreateFileRequestBody
         body = CreateFileRequestBody.builder().file_type('stream').file_name(name).file(source).build()
         response = self.client.im.v1.file.create(CreateFileRequest.builder().request_body(body).build())
         code = response.code

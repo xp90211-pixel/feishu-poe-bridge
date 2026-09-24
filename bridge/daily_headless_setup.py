@@ -21,10 +21,12 @@ def paths(root):
 
 
 def idle(c):
+    if c.execute("SELECT 1 FROM meta WHERE key='daily_image_browser_schema' AND value='1'").fetchone():
+        require(not c.execute("SELECT 1 FROM daily_image_reads WHERE state NOT IN ('CLOSED','WAIT_RETRY')").fetchone(),'DAILY_HEADLESS_CUTOVER_BUSY')
     require(c.execute('SELECT clean FROM daily_executor WHERE id=1').fetchone()[0]==1
             and c.execute("SELECT 1 FROM tasks t JOIN daily_jobs j ON j.task_id=t.id WHERE t.state IN ('QUEUED','RUNNING')").fetchone() is None
             and c.execute("SELECT 1 FROM daily_files WHERE state='DOWNLOADING'").fetchone() is None
-            and c.execute("SELECT 1 FROM outbox o JOIN daily_outbox d ON d.id=o.id WHERE o.state IN ('PENDING','SENDING')").fetchone() is None,
+            and c.execute("SELECT 1 FROM outbox o JOIN daily_outbox d ON d.id=o.id WHERE o.state IN ('PENDING','SENDING','WAITING_FILE')").fetchone() is None,
             'DAILY_HEADLESS_CUTOVER_BUSY')
     if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_video_results'").fetchone():
         require(c.execute("SELECT 1 FROM daily_video_results WHERE state IN ('RECEIVING','UPLOADING','RECOVERY_RECEIVING','CLEANING')").fetchone() is None,
@@ -60,13 +62,13 @@ def stage(root):
     plan={'v':1,'state':'STAGING','version':VERSION,'config':desired,'extension_backup':str(backup),
           'at':time.time(),'production_changed':False}
     write_json(plan_path,plan)
-    names=['daily-client.mjs','daily-controller.mjs','daily-window.mjs','daily-idle-home.mjs','daily-page.mjs',
+    names=['daily-client.mjs','daily-controller.mjs','daily-window.mjs','daily-idle-home.mjs','daily-page.mjs','daily-result-check.mjs','daily-image.mjs','daily-image-client.mjs',
            'daily-login-page.mjs','daily-login-check.mjs','daily-headless-windows.mjs','daily-headless-worker.mjs',
            'daily-headless-popup.html','daily-headless-popup.mjs']
     for name in names:shutil.copyfile(root/'extension'/name,lab/'extension'/name)
     spec=importlib.util.spec_from_file_location('headless_daily_build',root/'scripts/build-attachment-page.py')
     builder=importlib.util.module_from_spec(spec);spec.loader.exec_module(builder)
-    bundle=builder.build(['daily-files.mjs','daily-video.mjs','daily-page.mjs','daily-content.mjs'],
+    bundle=builder.build(['daily-files.mjs','daily-video.mjs','daily-image.mjs','daily-page.mjs','daily-content.mjs'],
                          'return modules["daily-content.mjs"].installDailyContent();')
     (lab/'extension/daily-page-bundle.js').write_text(bundle,encoding='utf-8',newline='\n')
     manifest={**previous,'version':VERSION,'version_name':VERSION+' 专用无头日常候选',

@@ -15,7 +15,7 @@ SDK 脚本使用锁定的官方 PyPI wheel 和依赖校验；其他平台需另�
 
 ## 2. 配置飞书应用
 
-在[飞书开发者后台](https://open.feishu.cn/app)创建或使用企业自建应用，启用机器人能力。接收事件选择长连接，订阅 `im.message.receive_v1` 和卡片回调 `card.action.trigger`。消息读取需要 `im:message.p2p_msg:readonly` 或已有等效权限，回复需要 `im:message:send_as_bot`，文件资源需要相关资源读取权限；视频原文件上传另需 `im:resource`。按控制台要求发布应用，并设置实际使用成员的可用范围。
+在[飞书开发者后台](https://open.feishu.cn/app)创建或使用企业自建应用，启用机器人能力。接收事件选择长连接，订阅 `im.message.receive_v1` 和卡片回调 `card.action.trigger`。消息读取需要 `im:message.p2p_msg:readonly` 或已有等效权限，回复需要 `im:message:send_as_bot`，文件资源需要相关资源读取权限；图片或视频原文件上传另需 `im:resource`。按控制台要求发布应用，并设置实际使用成员的可用范围。
 
 准备自己的 App ID、企业 `tenant_key` 和 App Secret。企业标识必须来自该应用所属企业的实际信息，不能把用户 ID、聊天 ID 或示例值当作企业标识。不要把 Secret 放进命令参数、截图、聊天或源码。
 
@@ -39,6 +39,24 @@ $bridgeTenantKey = '自己的企业tenant_key'
 ```
 
 Native 注册只绑定当前 Windows 用户及该扩展 ID。如已存在注册，先核对原项目，不覆盖另一实例。`initialize` 仅在数据库不存在时创建空库；已有库会明确拒绝，不重置数据。`migrate` 随后备份并建立日常服务结构。`save-secret` 在本机隐藏输入，使用当前用户 DPAPI 加密保存。已有配置不要重复运行 `configure`、`initialize` 或配对命令。
+
+### 可选：启用 Sunburst 图片生成
+
+`config/models.example.json` 已含四个新增模型的真实参数契约；Grok-4.7、GPT-6-Astra 和 Claude-Opus-5.5 默认启用，Sunburst 默认关闭。加载顺序为自己的 `.local/models.json` 优先，否则读取此示例目录；升级不会覆盖已有本地目录。已有用户须把需要的新条目合并到自己的目录，保留原条目和设置。
+
+首次启用 Sunburst 前，在配置和日常迁移完成、网关停止且执行器空闲时，依次执行：
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -m bridge.daily_entry migrate-images
+.\.venv\Scripts\python.exe -X utf8 -m bridge.daily_entry migrate-image-browser
+if (-not (Test-Path -LiteralPath '.\.local\models.json')) {
+    Copy-Item -LiteralPath '.\config\models.example.json' -Destination '.\.local\models.json'
+}
+```
+
+两步分别备份并建立图片结果/本题交付结构和浏览器图片读取结构，已完成的迁移不会重置数据。随后编辑自己的 `.local/models.json`，仅把 `GPT-Image-2.5-Sunburst` 条目的 `enabled` 改为 `true`；首次建议保留默认正方形 `1024x1024`、质量 `low`。管理员须有图片生成费用安排和上述文件权限，发行包不购买或充值。若仅使用文字，可保留关闭并跳过这两步。
+
+接着按下一节正常启动。新话题卡片选择 Sunburst，默认回传链接；需要原文件时在开始前选择“本次回传原图”，该选择只作用于本题。已生成的结果可在原话题用 `发送原图 <已收到的完整原图链接>` 取原文件，使用图片结果消息中的完整资源链接，不使用飞书“复制消息链接”。开始或提交后不要重复点击。
 
 ## 4. 首次启动
 
@@ -78,4 +96,6 @@ Native 注册只绑定当前 Windows 用户及该扩展 ID。如已存在注册�
 
 无头 1.0.26 已在一个完成首次配置的专用 Profile 中实测。公开快照不带该机器的 key、扩展 ID、Native 注册、登录资料、探测证明或数据库。历史 `bridge.daily_headless_setup stage/revise/activate` 是已有实例的受控迁移工具，依赖旧安装和真实检查记录；**不适用于全新解压目录**。本版没有通用无头首次安装向导。
 
-已有实例升级前先空闲停止、备份原库和配置，保留未知提交与原视频。仅替换经核对的组件，保留本地扩展身份、路径和所属 Profile；不能整目录覆盖 `.local`，不能用源码 zip 重置运行数据。新用户先使用常规入口，专用模式的完整引导及真实重登恢复留待后续版本。
+rc.2 的发行号与 Chrome 组件版本分开：常规仍为1.0.24、专用仍为1.0.26，不能仅凭版本号判断后台新代码已经生效。已有实例升级前先空闲停止、备份原库和配置，保留未知提交与原媒体。仅替换经核对的组件，保留本地扩展身份、路径和所属 Profile；涉及后台静态模块时重新加载对应扩展，再检查真实 Native 连接。图片链路要求实际 `daily-image-browser-v3` 能力；磁盘复制不代替连接确认。
+
+已有图片实例也按上述 `migrate-images`→`migrate-image-browser` 顺序检查兼容结构，再合并自己的模型目录，正常恢复服务。不能整目录覆盖 `.local`，不能用源码 zip 重置运行数据或将原未知任务重新排队。新用户先使用常规入口，专用模式的完整引导及真实重登恢复留待后续版本。

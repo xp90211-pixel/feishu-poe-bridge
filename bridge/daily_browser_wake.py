@@ -93,6 +93,11 @@ class DailyBrowserWake:
     def demand(self, c):
         if c.execute('SELECT clean FROM daily_executor WHERE id=1').fetchone()[0] != 1:
             return False
+        from .daily_image_browser import BrowserImageReads
+        from .daily_image_results import DailyImageResults
+        images=BrowserImageReads(DailyImageResults(self.store))
+        if images.enabled and (images.active(c) or images.pending(c)):
+            return True
         row = self.store.next_eligible(c, allow_video=self.video_enabled,
                                       allow_video_references=self.video_enabled)
         if row is None:

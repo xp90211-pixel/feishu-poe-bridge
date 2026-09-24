@@ -40,6 +40,35 @@
     }
   },
   {
+    "id": "Grok-4.7", "url": "https://poe.com/Grok-4.7", "profile": "grok-47-v1", "enabled": true,
+    "parameters": {
+      "web_search": {"options": [false, true], "default": false},
+      "reasoning_effort": {"options": ["low", "medium", "high", "xhigh"], "default": "low"}
+    }
+  },
+  {
+    "id": "GPT-6-Astra", "url": "https://poe.com/GPT-6-Astra", "profile": "astra-v1", "enabled": true,
+    "parameters": {
+      "web_search": {"options": [false, true], "default": false},
+      "reasoning_effort": {"options": ["low", "medium", "high", "xhigh", "max"], "default": "low"}
+    }
+  },
+  {
+    "id": "Claude-Opus-5.5", "url": "https://poe.com/Claude-Opus-5.5", "profile": "claude-opus-v1", "enabled": true,
+    "parameters": {
+      "web_search": {"options": [false, true], "default": false},
+      "reasoning_effort": {"options": ["low", "medium", "high", "xhigh", "max"], "default": "low"},
+      "show_reasoning": {"options": [false, true], "default": false}
+    }
+  },
+  {
+    "id": "GPT-Image-2.5-Sunburst", "url": "https://poe.com/GPT-Image-2.5-Sunburst", "profile": "sunburst-image-v1", "enabled": false,
+    "parameters": {
+      "aspect_ratio": {"options": ["auto", "1024x1024", "1536x1024", "1024x1536"], "default": "1024x1024"},
+      "quality": {"options": ["auto", "low", "medium", "high", "xhigh", "max"], "default": "low"}
+    }
+  },
+  {
     "id": "Gemini-Omni-1.1-Flash", "url": "https://poe.com/Gemini-Omni-1.1-Flash", "profile": "omni-video-v2", "enabled": false,
     "parameters": {
       "task": {"options": ["Auto"], "default": "Auto"},

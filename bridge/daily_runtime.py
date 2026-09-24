@@ -9,6 +9,9 @@ import uuid
 from .daily_service import DailyService
 from .daily_files import DailyFileDownloads
 from .daily_video_results import DailyVideoResults, CAPABILITY, REFERENCE_CAPABILITY
+from .daily_image_results import DailyImageResults
+from .daily_image_browser import CAPABILITY as IMAGE_BROWSER_CAPABILITY
+from .daily_model_support import CAPABILITY as MODELS_CAPABILITY
 from .daily_store import require
 from .daily_status import stop_requested
 from .domain import BridgeError
@@ -38,6 +41,7 @@ class DailyGatewayRuntime:
         self.run_id=uuid.uuid4().hex
         self.files=DailyFileDownloads(self.service,resource_source,stopped=self._stop.is_set)
         self.video_results=DailyVideoResults(store)
+        self.image_results=DailyImageResults(store, stopped=self._stop.is_set)
         from .daily_browser_wake import DailyBrowserWake
         self.browser_wake=DailyBrowserWake(store,catalog,config,video_enabled=self.video_results.enabled)
 
@@ -68,6 +72,8 @@ class DailyGatewayRuntime:
                    'poe_send_enabled':state['poe_send_enabled'],
                    'video_capability':CAPABILITY if self.video_results.enabled else None,
                    'reference_capability':REFERENCE_CAPABILITY if self.video_results.enabled else None,
+                   'models_capability':MODELS_CAPABILITY if self.image_results.enabled else None,
+                   'image_capability':IMAGE_BROWSER_CAPABILITY if self.image_results.browser_enabled else None,
                    'file_cleanup_codes':state['file_cleanup_codes']}
             with self.store.transaction() as c:
                 if stop_requested(c,self.run_id):
@@ -87,6 +93,7 @@ class DailyGatewayRuntime:
                 self.store.recover_delivery()
                 self.files.recover()
                 self.video_results.recover()
+                self.image_results.recover()
             self._state='PREPARED'
             for role in ('delivery','download','heartbeat','browser-wake'):
                 thread=threading.Thread(target=self._work,args=(role,),name='daily-'+role,daemon=True)
@@ -158,6 +165,8 @@ class DailyGatewayRuntime:
                 elif role=='download':
                     self.files.poll_once()
                     self.files.cleanup_expired()
+                    if self._connection=='connected':self.image_results.poll_once(self.transport)
+                    self.image_results.cleanup()
                     if self._connection=='connected':
                         self.video_results.upload_once(self.transport)
                     self.video_results.cleanup()

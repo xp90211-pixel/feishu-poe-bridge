@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {rememberHeadlessBootstrap,shutdownHeadlessWindows} from '../extension/daily-headless-windows.mjs';
+import {rememberHeadlessBootstrap,shutdownHeadlessWindows,ensureHeadlessBootstrap} from '../extension/daily-headless-windows.mjs';
 
 function fixture({execution=false}={}){
   const session={},local={},events=[];
@@ -52,4 +52,26 @@ test('a lost shutdown acknowledgement or changed membership never closes a windo
   await assert.rejects(shutdownHeadlessWindows(f.api,async()=>{f.windows[0].tabs.push({id:12});}),
     {code:'DAILY_HEADLESS_SHUTDOWN_UNCONFIRMED'});
   assert.deepEqual(f.events,[]);
+});
+
+test('a missing blank bootstrap is replaced once before the last execution window can close',async()=>{
+  const f=fixture({execution:true});f.windows.shift();
+  f.api.windows.create=async args=>{
+    assert.equal(args.url,'about:blank');assert.equal(args.focused,false);f.events.push('create-blank');
+    const w={id:3,type:'normal',incognito:false,focused:false,tabs:[{id:30,windowId:3,url:'about:blank',incognito:false}]};
+    f.windows.push(w);return structuredClone(w);
+  };
+  assert.deepEqual(await ensureHeadlessBootstrap(f.api),{window_id:3,tab_id:30});
+  await ensureHeadlessBootstrap(f.api);assert.deepEqual(f.events,['create-blank']);
+  await shutdownHeadlessWindows(f.api,f.permit);
+  assert.deepEqual(f.events,['create-blank','empty-proof','native-permit','remove:2','remove:3']);
+});
+
+test('uncertain blank creation and a user-modified bootstrap stop before any task window close',async()=>{
+  const f=fixture({execution:true});f.windows.shift();let creates=0;
+  f.api.windows.create=async()=>{creates++;throw new Error('unknown');};
+  await assert.rejects(ensureHeadlessBootstrap(f.api));await assert.rejects(ensureHeadlessBootstrap(f.api));
+  assert.equal(creates,1);assert.deepEqual(f.events,[]);
+  const other=fixture({execution:true});other.windows[0].tabs[0].url='https://poe.com/';
+  await assert.rejects(ensureHeadlessBootstrap(other.api));assert.deepEqual(other.events,[]);
 });

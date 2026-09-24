@@ -16,6 +16,35 @@ export async function rememberHeadlessBootstrap(api){
   return saved;
 }
 
+// Keep a verified blank window alive until Native acknowledges result closure.
+// Unknown window creation remains latched and is never attempted again.
+export async function ensureHeadlessBootstrap(api){
+  const prior=(await api.storage.session.get('dailyHeadlessBootstrap')).dailyHeadlessBootstrap;
+  const replacement=(await api.storage.session.get('dailyHeadlessBootstrapReplacement')).dailyHeadlessBootstrapReplacement;
+  if(!id(prior?.window_id)||!id(prior?.tab_id))throw fail('DAILY_HEADLESS_BOOTSTRAP_UNCONFIRMED');
+  const windows=await api.windows.getAll({populate:true});
+  const existing=windows.find(w=>w.id===prior.window_id);
+  if(existing){
+    const tab=existing.tabs?.[0];
+    if(!tab||!sole(existing,tab)||tab.id!==prior.tab_id||tab.url!=='about:blank')
+      throw fail('DAILY_HEADLESS_BOOTSTRAP_UNCONFIRMED');
+    return prior;
+  }
+  if(windows.some(w=>w.tabs?.some(t=>t.id===prior.tab_id))||replacement)
+    throw fail('DAILY_HEADLESS_BOOTSTRAP_UNCONFIRMED');
+  await api.storage.session.set({dailyHeadlessBootstrapReplacement:{phase:'CREATE_REQUESTED',previous:prior}});
+  const made=await api.windows.create({url:'about:blank',type:'normal',incognito:false,focused:false,state:'minimized'});
+  const tab=made?.tabs?.[0];
+  if(!id(made?.id)||windows.some(w=>w.id===made.id)||!id(tab?.id)||!sole(made,tab)||tab.url!=='about:blank')
+    throw fail('DAILY_HEADLESS_BOOTSTRAP_UNCONFIRMED');
+  const observed=await api.windows.get(made.id,{populate:true});
+  if(!sole(observed,tab)||observed.tabs[0].url!=='about:blank'||observed.focused!==false)
+    throw fail('DAILY_HEADLESS_BOOTSTRAP_UNCONFIRMED');
+  const saved={window_id:made.id,tab_id:tab.id};
+  await api.storage.session.set({dailyHeadlessBootstrap:saved,dailyHeadlessBootstrapReplacement:{phase:'BOUND',...saved}});
+  return saved;
+}
+
 function emptyOwnedDraft(){
   try{
     const all=selector=>Array.from(document.querySelectorAll(selector));

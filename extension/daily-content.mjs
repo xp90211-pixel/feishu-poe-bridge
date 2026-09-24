@@ -7,11 +7,29 @@ export function installDailyContent() {
   const key='__feishuPoeDailyPageV3';
   if (globalThis[key]) return;
   let current=null, receiver=null, selected=false, lastTask=null, recovery=false;
+  let resultCheckJob=null;
   const page=createDailyPageAdapter({document,window,location});
   const sameJob=value=>current && value?.task_id===current.task_id;
   const error=code=>({ok:false,code});
   const call=async(action,args)=>{
     try {
+      if (action==='video_recheck' || action==='result_check' || action==='image_result_check') {
+        if (current) return error('DAILY_PAGE_ALREADY_IN_USE');
+        resultCheckJob ??= structuredClone(args.job);
+        if (JSON.stringify(resultCheckJob)!==JSON.stringify(args.job)) return error('DAILY_PAGE_TASK_CHANGED');
+        return page.recheckVideo(resultCheckJob,args.binding,args.deadline_ms,action!=='video_recheck',action==='image_result_check');
+      }
+      if (resultCheckJob) {
+        if (['result_image_link','result_image_open','result_image_read','result_image_abort','result_image_retry'].includes(action)
+          && args.task_id===resultCheckJob.task_id)
+          return page.resultImage(resultCheckJob,action.slice('result_image_'.length),args);
+        if (['result_video_open','result_video_read','result_video_abort'].includes(action)
+          && args.task_id===resultCheckJob.task_id)
+          return page.resultVideo(resultCheckJob,action.slice('result_video_'.length),args.offset);
+        if (!['video_recheck_close','result_check_close'].includes(action) || args.task_id!==resultCheckJob.task_id)
+          return error('DAILY_VIDEO_RECHECK_READ_ONLY');
+        return page.recheckClose(resultCheckJob,args.binding);
+      }
       if (action==='inspect_existing_video') {
         if (current) return error('DAILY_PAGE_ALREADY_IN_USE');
         return page.inspectExistingVideo(args.binding,args.deadline_ms);
@@ -58,6 +76,7 @@ export function installDailyContent() {
       }
       if (['prepare','fill','ready','submit','observe'].includes(action)) return page[action](current);
       if (action==='verify_parameters') return page.verifyParameters(current);
+      if (action==='verify_video_close' || action==='verify_result_close') return page.verifyVideoClose(current,args.binding);
       if (action==='video_link') return page.videoLink(current);
       if (action==='video_open') return page.videoOpen(current);
       if (action==='video_read') return page.videoRead(current,args.offset);

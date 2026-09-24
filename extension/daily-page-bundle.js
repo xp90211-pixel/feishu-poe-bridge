@@ -671,13 +671,194 @@ class DailyVideoDownload {
 
 return Object.freeze({isBoundVideoPlayback:isBoundVideoPlayback,inspectDailyVideoResult:inspectDailyVideoResult,inspectDailyVideoLink:inspectDailyVideoLink,DailyVideoDownload:DailyVideoDownload});
 })();
-// daily-page.mjs sha256 476395e2ada7de725a1024119bef5a3b6556c6227e818c921b1d2585b8614ee1
+// daily-image.mjs sha256 2aab6fa0842c2748d40f12572ab04dc0b98e3931fc0e759bb2928dd0e3e0e4ee
+modules["daily-image.mjs"] = (()=>{
+// Actual Sunburst answer layout observed 2026-09-23. Inspect only the original
+// assistant body, excluding avatars, question attachments and arbitrary links.
+const sourcePattern = /^https:\/\/pfst\.cf2\.poecdn\.net\/base\/image\/[0-9a-f]{64}\?w=[1-9][0-9]*&h=[1-9][0-9]*&pmaid=[1-9][0-9]*$/u;
+const fail = () => { throw Object.assign(new Error('DAILY_IMAGE_RESULT_UNVERIFIED'), {dailyCode:'DAILY_IMAGE_RESULT_UNVERIFIED'}); };
+const has = (node, prefix) => Array.from(node?.classList ?? []).some(value => value.startsWith(prefix));
+
+function inspectDailyImages(answer, visible) {
+  const bodies = Array.from(answer.querySelectorAll('[class]')).filter(node => has(node,'Message_selectableText__') && visible(node));
+  if (bodies.length !== 1) fail();
+  const body = bodies[0];
+  if (body.querySelector('video,audio,iframe,object,embed')) fail();
+  const containers = Array.from(body.querySelectorAll('[class]')).filter(node => has(node,'MarkdownImage_imageContainer__'));
+  const images = Array.from(body.querySelectorAll('img'));
+  if (!containers.length) {
+    if (images.length || body.textContent.trim()) fail();
+    return {ready:false,images:[]};
+  }
+  if (containers.length !== images.length) fail();
+  const sources = new Set(), result = [];
+  let loaded = true;
+  for (const container of containers) {
+    const items = Array.from(container.querySelectorAll('img'));
+    const buttons = Array.from(container.querySelectorAll('button'));
+    if (!visible(container) || items.length !== 1 || !has(items[0],'MarkdownImage_image__')
+      || buttons.length !== 1 || !has(buttons[0],'MarkdownImage_downloadImageButton__')
+      || buttons[0].getAttribute('data-downloading') !== 'false'
+      || buttons[0].disabled || buttons[0].getAttribute('aria-disabled') === 'true') fail();
+    const img = items[0], source = img.currentSrc || img.getAttribute('src');
+    if (!sourcePattern.test(source ?? '') || source !== img.getAttribute('src') || sources.has(source)) fail();
+    sources.add(source);
+    const url = new URL(source), width = Number(url.searchParams.get('w')), height = Number(url.searchParams.get('h'));
+    if (![width,height].every(value => Number.isSafeInteger(value) && value > 0 && value <= 32768)) fail();
+    if (!img.complete || !img.naturalWidth || !img.naturalHeight) loaded = false;
+    else if (img.naturalWidth !== width || img.naturalHeight !== height) fail();
+    result.push({source_url:source,width,height});
+  }
+  // Report every output in DOM order. Never silently keep only the first image.
+  return {ready:loaded,images:result};
+}
+
+// Browser-managed ordinary CORS read of the exact already displayed asset.
+// No additional host permission, credential export, transformation, or total quota.
+const streamFail = code => Object.assign(new Error(code), {dailyCode: code});
+const streamRequire = (condition, code) => { if (!condition) throw streamFail(code); };
+async function inspectDailyImageLink({inspect,window:win=globalThis}) {
+  const media=inspect(),controller=new win.AbortController();
+  streamRequire(media.ready && sourcePattern.test(media.source_url),'DAILY_IMAGE_RESULT_UNVERIFIED');
+  let timer,response,networkFailure=false;
+  try {
+    response=await Promise.race([win.fetch(media.source_url,{method:'HEAD',mode:'cors',credentials:'omit',
+      redirect:'error',cache:'no-store',referrerPolicy:'no-referrer',signal:controller.signal}),
+      new Promise((_,reject)=>{timer=win.setTimeout(()=>{controller.abort();reject(new Error('timeout'));},8000);})]);
+  } catch {networkFailure=true;} finally {win.clearTimeout(timer);}
+  const actual=inspect();
+  streamRequire(actual.ready && ['source_url','width','height'].every(k=>actual[k]===media[k]),'DAILY_IMAGE_SOURCE_CHANGED');
+  streamRequire(!networkFailure && ![408,425,429].includes(response?.status)
+    && !(response?.status>=500 && response.status!==501),'DAILY_IMAGE_PUBLIC_LINK_NETWORK_WAIT');
+  const mime=response?.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+  if(response?.status===200 && !response.redirected && ['basic','cors'].includes(response.type)
+    && response.url===media.source_url && ['image/png','image/jpeg','image/webp','image/gif','image/avif'].includes(mime))
+    return {available:true,source_url:media.source_url,mime,checked_at_ms:Date.now()};
+  return {available:false,code:'DAILY_IMAGE_PUBLIC_LINK_UNAVAILABLE'};
+}
+
+class DailyImageDownload {
+  constructor({inspect, window: win = globalThis}) {
+    this.inspect = inspect; this.win = win; this.state = 'NEW'; this.size = 0;
+    this.reader = null; this.controller = null; this.reading = false;
+    this.pagehide = () => { void this.abort(); };
+  }
+  assertSame() {
+    const actual = this.inspect();
+    streamRequire(actual.ready && ['source_url','width','height'].every(key => actual[key] === this.media[key]),
+      'DAILY_IMAGE_SOURCE_CHANGED');
+  }
+  async bounded(operation) {
+    let timer;
+    try {
+      return await Promise.race([operation(), new Promise((_, reject) => {
+        timer = this.win.setTimeout(() => {
+          reject(streamFail('DAILY_IMAGE_DOWNLOAD_IDLE_TIMEOUT')); this.controller?.abort();
+        }, 10000);
+      })]);
+    } finally { this.win.clearTimeout(timer); }
+  }
+  async open() {
+    streamRequire(this.state === 'NEW', 'DAILY_IMAGE_DOWNLOAD_ALREADY_ATTEMPTED');
+    this.state = 'OPENING'; // A new read requires a separately acknowledged cleanup.
+    try {
+      this.media = this.inspect();
+      streamRequire(this.media.ready, 'DAILY_IMAGE_RESULT_UNVERIFIED');
+      this.controller = new this.win.AbortController();
+      this.win.addEventListener?.('pagehide', this.pagehide, {once: true});
+      const response = await this.bounded(() => this.win.fetch(this.media.source_url, {
+        method: 'GET', mode: 'cors', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
+        referrerPolicy: 'strict-origin-when-cross-origin', signal: this.controller.signal,
+      }));
+      this.assertSame();
+      streamRequire(![408,425,429].includes(response.status) && response.status<500,'DAILY_IMAGE_NETWORK_WAIT');
+      streamRequire(this.state === 'OPENING' && response.status === 200 && !response.redirected
+        && ['basic','cors'].includes(response.type) && response.url === this.media.source_url,
+      'DAILY_IMAGE_DOWNLOAD_RESPONSE_UNVERIFIED');
+      this.mime = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+      streamRequire(['image/png','image/jpeg','image/webp','image/gif','image/avif'].includes(this.mime),
+        'DAILY_IMAGE_FORMAT_UNSUPPORTED');
+      const length = response.headers.get('content-length');
+      const encoded = response.headers.get('content-encoding');
+      this.declared = null;
+      if (length !== null && (!encoded || encoded.toLowerCase() === 'identity')) {
+        streamRequire(/^[1-9][0-9]*$/u.test(length) && Number.isSafeInteger(Number(length)),
+          'DAILY_IMAGE_LENGTH_INVALID');
+        this.declared = Number(length);
+      }
+      // Require a Fetch byte stream; real content-world capability still needs
+      // validation. Never fall back to a whole-file Blob/arrayBuffer read.
+      try { this.reader = response.body.getReader({mode: 'byob'}); }
+      catch { throw streamFail('DAILY_IMAGE_BYTE_STREAM_UNAVAILABLE'); }
+      this.state = 'OPEN';
+      return {declared_size: this.declared, mime: this.mime};
+    } catch (error) {
+      await this.abort();
+      throw error.dailyCode ? error : streamFail('DAILY_IMAGE_DOWNLOAD_FAILED');
+    }
+  }
+  async next(offset) {
+    streamRequire(this.state === 'OPEN' && !this.reading, 'DAILY_IMAGE_DOWNLOAD_NOT_READY');
+    this.reading = true;
+    try {
+      streamRequire(Number.isSafeInteger(offset) && offset === this.size, 'DAILY_IMAGE_OFFSET_CHANGED');
+      this.assertSame();
+      if (this.eof) return this.finish();
+      const part = await this.bounded(() => this.reader.read(new Uint8Array(16384)));
+      this.assertSame();
+      streamRequire(this.state === 'OPEN' && typeof part.done === 'boolean', 'DAILY_IMAGE_DOWNLOAD_NOT_READY');
+      const bytes = part.value;
+      streamRequire(bytes instanceof Uint8Array && bytes.byteLength <= 16384,
+        'DAILY_IMAGE_CHUNK_INVALID');
+      if (part.done && bytes.byteLength === 0) return this.finish();
+      streamRequire(bytes.byteLength > 0 && Number.isSafeInteger(this.size + bytes.byteLength)
+        && (this.declared === null || this.size + bytes.byteLength <= this.declared),
+      'DAILY_IMAGE_LENGTH_INVALID');
+      const data = this.win.btoa(String.fromCharCode(...bytes));
+      this.size += bytes.byteLength;
+      // A byte reader may return a final partial view with done=true. Deliver
+      // those bytes once; expose EOF only after the caller acknowledges them.
+      this.eof = part.done;
+      return {done: false, offset, data, size: this.size};
+    } catch (error) {
+      await this.abort();
+      throw error.dailyCode ? error : streamFail('DAILY_IMAGE_DOWNLOAD_FAILED');
+    } finally { this.reading = false; }
+  }
+  finish() {
+    streamRequire(this.size > 0 && (this.declared === null || this.size === this.declared),
+      'DAILY_IMAGE_DOWNLOAD_INCOMPLETE');
+    this.state = 'ENDED'; this.release();
+    return {done: true, size: this.size};
+  }
+  release() {
+    try { this.reader?.releaseLock(); } catch {}
+    this.reader = null;
+    this.win.removeEventListener?.('pagehide', this.pagehide);
+  }
+  async abort() {
+    this.state = 'FAILED';
+    this.controller?.abort();
+    // A cancelled reader's underlying source may never settle. Cancellation
+    // must still return promptly after disconnect or human intervention.
+    try {
+      const cancelled = this.reader?.cancel();
+      if (cancelled) void (async () => { try { await cancelled; } catch {} })();
+    } catch {}
+    this.release();
+  }
+}
+
+return Object.freeze({inspectDailyImages:inspectDailyImages,inspectDailyImageLink:inspectDailyImageLink,DailyImageDownload:DailyImageDownload});
+})();
+// daily-page.mjs sha256 2688992ad966c0a4c8f03970eefbbc8ac1e028881161882e30617eaa1554bd5b
 modules["daily-page.mjs"] = (()=>{
 // Ordinary daily path. Selectors are reused from the historical Poe adapters;
 // this module and fixtures do not establish current upstream compatibility.
 // Instantiate in the selected document's ISOLATED world. The Host owns the
 // persistent task/intent/outbox and must record intent BEFORE submit().
 const {inspectDailyVideoResult,inspectDailyVideoLink,DailyVideoDownload,isBoundVideoPlayback}=modules["daily-video.mjs"];
+const {inspectDailyImages,DailyImageDownload,inspectDailyImageLink}=modules["daily-image.mjs"];
 function createDailyPageAdapter({document: doc = globalThis.document,
   window: win = globalThis, location: loc = globalThis.location} = {}) {
   const CHAT = /^https:\/\/poe\.com\/chat\/[A-Za-z0-9]{8,64}$/u;
@@ -709,6 +890,19 @@ function createDailyPageAdapter({document: doc = globalThis.document,
     'muse-v1': {id: 'muse-spark-1-1', specs: [
       ['web_search', 'Generation', 'Web Search', null],
       ['reasoning_effort', 'Generation', 'Reasoning Effort', ['low', 'medium', 'high']]]},
+    'grok-47-v1': {id: 'Grok-4.7', specs: [
+      ['web_search', 'Model controls', 'Web Search', null],
+      ['reasoning_effort', 'Model controls', 'Reasoning Effort', ['low', 'medium', 'high', 'xhigh']]]},
+    'astra-v1': {id: 'GPT-6-Astra', specs: [
+      ['web_search', 'Generation', 'Web Search', null],
+      ['reasoning_effort', 'Generation', 'Reasoning effort', ['low', 'medium', 'high', 'xhigh', 'max']]]},
+    'claude-opus-v1': {id: 'Claude-Opus-5.5', specs: [
+      ['web_search', 'Generation', 'Web Search', null],
+      ['reasoning_effort', 'Generation', 'Effort', ['low', 'medium', 'high', 'xhigh', 'max']],
+      ['show_reasoning', 'Generation', 'Show reasoning', null]]},
+    'sunburst-image-v1': {id: 'GPT-Image-2.5-Sunburst', specs: [
+      ['aspect_ratio', 'Generation', 'Aspect Ratio', ['auto', '1024x1024', '1536x1024', '1024x1536']],
+      ['quality', 'Generation', 'Quality', ['auto', 'low', 'medium', 'high', 'xhigh', 'max']]]},
     'omni-video-v1': {id: 'Gemini-Omni-1.1-Flash', specs: [
       ['task', 'Generation', 'Task', ['Auto']],
       ['resolution', 'Generation', 'Resolution', ['360p', '720p', '1080p', '4K']],
@@ -719,6 +913,7 @@ function createDailyPageAdapter({document: doc = globalThis.document,
       ['aspect_ratio', 'Generation', 'Aspect ratio', ['16:9', '9:16']]]},
   };
   const isVideo = job => ['omni-video-v1', 'omni-video-v2'].includes(job.model.profile);
+  const isImage = job => job.model.profile === 'sunburst-image-v1';
   const fail = code => { throw Object.assign(new Error(code), {dailyCode: code}); };
   const require = (condition, code) => { if (!condition) fail(code); };
   const list = (root, selector) => Array.from(root.querySelectorAll(selector));
@@ -750,6 +945,8 @@ function createDailyPageAdapter({document: doc = globalThis.document,
   const inspectedResults = new Set();
   const revealedResults = new Set();
   let inspectionBusy = false;
+  let resultCheck = null;
+  const recheckIntervention = event => { if (event.isTrusted && resultCheck) resultCheck.intervened = true; };
   const intervention = event => {
     if (!active || !event.isTrusted || ownAction) return;
     if (!active.intervened && active.phase === 'COMPLETE' && isVideo(active.job)) {
@@ -760,6 +957,8 @@ function createDailyPageAdapter({document: doc = globalThis.document,
   const events = ['pointerdown', 'keydown', 'input', 'change'];
   const own = callback => { ownAction++; try { return callback(); } finally { ownAction--; } };
   const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+  const sameImage=(a,b)=>plain(a)&&plain(b)&&Object.keys(a).length===3&&Object.keys(b).length===3
+    && ['source_url','width','height'].every(k=>a[k]===b[k]);
 
   function jobCopy(job) {
     require(plain(job) && text(job.task_id, 256) && text(job.session_id, 256)
@@ -775,6 +974,7 @@ function createDailyPageAdapter({document: doc = globalThis.document,
     const keys = Object.keys(job.parameters).sort();
     require(job.model.id !== 'Gemini-Omni-1.1-Flash' || isVideo(job),
       'DAILY_PAGE_PARAMETERS_UNVERIFIED');
+    require(job.model.id !== 'GPT-Image-2.5-Sunburst' || isImage(job), 'DAILY_PAGE_PARAMETERS_UNVERIFIED');
     if (job.model.profile !== 'candidate') {
       const profile = profiles[job.model.profile];
       require(job.model.id === profile.id && same(keys, profile.specs.map(spec => spec[0]).sort())
@@ -1008,6 +1208,28 @@ function createDailyPageAdapter({document: doc = globalThis.document,
     if (preparing) require(next.length === 0, 'DAILY_PAGE_HISTORY_CHANGED');
     return next;
   }
+  function resultRows(p,state) {
+    if (!state.imageOutput) return afterAnchor(p,state.job);
+    const ids=p.rows.map(row=>row.id),index=ids.indexOf(state.questionId);
+    require(ids.every(id=>MID.test(id)) && new Set(ids).size===ids.length && index>=0
+      && ids[index+1]===state.answerId,'DAILY_IMAGE_BINDING_CHANGED');
+    return p.rows.slice(index,index+2);
+  }
+  function checkedImages(state) {
+    require(isImage(state.job) && !state.intervened,'DAILY_IMAGE_BINDING_CHANGED');
+    const p=page(state,{observing:true}),rows=resultRows(p,state);
+    empty(p);currentNotices(p);
+    require(rows.length===2 && rows[0].id===state.questionId && rows[1].id===state.answerId
+      && rowRole(rows[0])==='user' && rowRole(rows[1])==='assistant'
+      && rows.every(row=>row.getAttribute('data-complete')==='true')
+      && display(bodyText(rows[0]))===display(state.job.question) && postedFiles(rows[0],state.job),
+      'DAILY_IMAGE_BINDING_CHANGED');
+    const names=classes(rows[1],'BotHeader_name__').filter(visible);
+    require(names.length===1 && names[0].textContent.trim()===state.job.model.label,'DAILY_PAGE_MODEL_CHANGED');
+    const media=inspectDailyImages(rows[1],visible);
+    require(media.ready && same(media.images,state.images),'DAILY_IMAGE_SOURCE_CHANGED');
+    return media;
+  }
   function empty(p) {
     const mirror = p.wrapper.getAttribute('data-replicated-value');
     require(p.input.value === '' && (!mirror || mirror === '') && p.cards.length === 0
@@ -1237,7 +1459,211 @@ function createDailyPageAdapter({document: doc = globalThis.document,
     return media;
   }
 
+  function observeSubmittedVideo(state, user, answer) {
+    const prior = state.videoMountWait;
+    require(!prior || (prior.questionId === user.id && prior.answerId === answer.id),
+      'DAILY_VIDEO_BINDING_CHANGED');
+    let media;
+    try { media = inspectDailyVideoResult(answer, visible); }
+    catch (error) {
+      // A completed answer can expose its attachment before mounting a player.
+      // The counts alone are not a recognized video result. Reveal this exact
+      // shell once and keep spaced observations eligible; elapsed polls cannot
+      // turn a slow mount into a failed generation. No source is exposed yet.
+      const code = 'DAILY_VIDEO_LAYOUT_PLAYER_A1_P0_V0_C0_S1_R0';
+      if (error.dailyCode !== code) throw error;
+      require(!state.video && state.phase !== 'COMPLETE'
+        && !answer.querySelector('source,audio,iframe,object,embed'), code);
+      const wait = prior ?? {questionId:user.id, answerId:answer.id, resolved:false};
+      state.videoMountWait = wait;
+      require(!wait.resolved, code);
+      if (!state.videoRevealed) {
+        const attachment = classes(answer, 'Attachments_videoAttachment__')[0];
+        require(typeof attachment.scrollIntoView === 'function', 'DAILY_VIDEO_LOAD_UNAVAILABLE');
+        state.videoRevealed = true;
+        own(() => attachment.scrollIntoView({block:'nearest', inline:'nearest'}));
+      }
+      return {ready:false};
+    }
+    if (prior) prior.resolved = true;
+    return media;
+  }
+
   return {
+    async recheckVideo(job, binding, deadline, generic = false, imageOutput = false) {
+      // A new, read-only document. It is never adopted as the submission
+      // document, and cannot select files, edit a draft or click a question.
+      try {
+        require(!active && !inspectionBusy, 'DAILY_PAGE_ALREADY_IN_USE');
+        const copy = jobCopy(job);
+        require(!imageOutput || generic && isImage(copy),'DAILY_IMAGE_BINDING_CHANGED');
+        require(win.navigator?.onLine !== false,'DAILY_RESULT_NETWORK_UNAVAILABLE');
+        require((generic || isVideo(copy)) && plain(binding) && Object.keys(binding).length === 3
+          && CHAT.test(binding.url) && MID.test(binding.question_id) && (MID.test(binding.answer_id) || generic && binding.answer_id === null)
+          && binding.question_id !== binding.answer_id && Number.isSafeInteger(deadline)
+          && Date.now() < deadline && deadline <= Date.now() + 65000, 'DAILY_VIDEO_RECHECK_INVALID');
+        const signature = JSON.stringify([copy, binding]);
+        require(!resultCheck || Boolean(resultCheck.imageOutput)===imageOutput,'DAILY_IMAGE_BINDING_CHANGED');
+        if (generic && resultCheck && resultCheck.answerId === null && binding.answer_id !== null
+          && same(resultCheck.job,copy) && resultCheck.chatUrl === binding.url && resultCheck.questionId === binding.question_id) {
+          resultCheck.answerId=binding.answer_id;resultCheck.signature=signature;
+        }
+        require(!resultCheck || resultCheck.signature === signature, 'DAILY_VIDEO_BINDING_CHANGED');
+        if (!resultCheck) {
+          resultCheck = {signature, job:copy, chatUrl:binding.url, questionId:binding.question_id,
+            answerId:binding.answer_id, phase:'RECHECK', clicked:true, recovery:true,
+            panelOpening:false, intervened:false,imageOutput};
+          for (const type of events) doc.addEventListener(type, recheckIntervention, true);
+        }
+        const state = resultCheck;
+        require(!state.intervened, 'DAILY_PAGE_USER_INTERVENTION');
+        if (!generic) require(!state.headAttempted, 'DAILY_VIDEO_LINK_ALREADY_ATTEMPTED');
+        const p = page(state, {observing:true}), rows = resultRows(p,state);
+        // A Stop control is allowed only as an incomplete observation. Empty
+        // composer/native input and exact posted references remain required.
+        empty({...p,busy:false}); currentNotices(p);
+        require(rows.length >= 1 && rows.length <= 2 && rows[0].id === binding.question_id
+          && rowRole(rows[0]) === 'user'
+          && (binding.answer_id === null || rows[1]?.id === binding.answer_id)
+          && rows[0].getAttribute('data-complete') === 'true'
+          && display(bodyText(rows[0])) === display(copy.question), 'DAILY_VIDEO_BINDING_CHANGED');
+        require(postedFiles(rows[0], copy), 'DAILY_PAGE_POSTED_FILES_MISSING');
+        if (!rows[1]) return {ok:true,read_only:true,complete:false,binding};
+        require(rowRole(rows[1]) === 'assistant' && MID.test(rows[1].id) && rows[1].id !== rows[0].id, 'DAILY_PAGE_ANSWER_ASSOCIATION_INVALID');
+        require(!list(rows[1],'button').some(node=>visible(node)&&node.getAttribute('aria-label')==='Retry'),
+          'DAILY_PAGE_UPSTREAM_FAILED');
+        const candidateBinding = {...binding,answer_id:rows[1].id};
+        const names = classes(rows[1], 'BotHeader_name__').filter(visible);
+        require(names.length <= 1 && (names.length === 0 && copy.model.profile === 'nano'
+          || names.length === 1 && names[0].textContent.trim() === copy.model.label), 'DAILY_PAGE_MODEL_CHANGED');
+        if (generic && binding.answer_id === null) return {ok:true,read_only:true,complete:false,binding:candidateBinding};
+        if (p.busy || rows[1].getAttribute('data-complete') !== 'true')
+          return {ok:true, read_only:true, complete:false};
+        if (generic && !isVideo(copy)) {
+          for (const label of [p.labels.copy,p.labels.follow]) {
+            const controls=list(rows[1],`button[aria-label="${label}"]`);
+            if(controls.length!==1||disabled(controls[0]))return {ok:true,read_only:true,complete:false,binding};
+          }
+          if (isImage(copy)) {
+            const media=inspectDailyImages(rows[1],visible);
+            require(!state.images || same(state.images,media.images),'DAILY_IMAGE_SOURCE_CHANGED');
+            if(media.ready)state.images=media.images;
+            return {ok:true,read_only:true,complete:media.ready,binding,result_type:'images',images:media.images};
+          }
+          const answer=bodyText(rows[1]);
+          return {ok:true,read_only:true,complete:Boolean(answer.trim()),binding,answer};
+        }
+        const media = observeSubmittedVideo(state, rows[0], rows[1]);
+        if (!media.ready) {
+          if (media.player && !state.videoRevealed) {
+            require(typeof media.player.scrollIntoView === 'function', 'DAILY_VIDEO_LOAD_UNAVAILABLE');
+            state.videoRevealed = true;
+            own(() => media.player.scrollIntoView({block:'nearest',inline:'nearest'}));
+          }
+          return {ok:true, read_only:true, complete:false};
+        }
+        const video = Object.fromEntries(['source','mime','width','height','duration'].map(key=>[key,media[key]]));
+        require(!state.video || same(state.video,video),'DAILY_VIDEO_SOURCE_CHANGED');
+        state.video = video;
+        if (generic && state.cachedLink && (state.cachedLink.available===false
+          || Date.now()-state.cachedLink.checked_at_ms>=0 && Date.now()-state.cachedLink.checked_at_ms<20000)) return state.cachedLink;
+        state.headAttempted = true;
+        const inspect = () => {
+          require(Date.now() < deadline, 'DAILY_VIDEO_RECHECK_EXPIRED');
+          require(!state.intervened, 'DAILY_PAGE_USER_INTERVENTION');
+          return checkedVideo(state);
+        };
+        const link = await inspectDailyVideoLink({window:win, inspect});
+        if (!generic) require(link.available === true, 'DAILY_VIDEO_RECHECK_LINK_UNAVAILABLE');
+        const result = {ok:true, read_only:true, complete:true, ...link, binding,
+          video:{mime:media.mime,width:media.width,height:media.height,duration:media.duration}};
+        if(generic){state.cachedLink=result;state.linkUnavailable=link.available===false;}
+        return result;
+      } catch (error) { return {ok:false, code:error.dailyCode ?? 'DAILY_VIDEO_RECHECK_FAILED'}; }
+    },
+    async resultImage(job,action,args) {
+      try {
+        const state=resultCheck;
+        require(state && same(state.job,jobCopy(job)) && isImage(state.job),'DAILY_IMAGE_BINDING_CHANGED');
+        if(action==='abort'){await state.imageDownload?.abort();return {ok:true};}
+        const media=checkedImages(state);
+        if(action==='retry'){
+          require(Number.isSafeInteger(args.position) && args.position>=0 && sameImage(args.image,media.images[args.position])
+            && (!state.imageDownload || ['FAILED','ENDED'].includes(state.imageDownload.state)), 'DAILY_IMAGE_READ_STILL_ACTIVE');
+          state.imageDownload=null;state.imageLinkPositions?.delete(args.position);
+          return {ok:true,read_only:true};
+        }
+        if(action==='open' || action==='link'){
+          require(Number.isSafeInteger(args.position) && args.position>=0 && args.position<media.images.length
+            && sameImage(args.image,media.images[args.position]),'DAILY_IMAGE_SOURCE_CHANGED');
+          if(action==='link'){
+            state.imageLinkPositions??=new Set();
+            require(!state.imageLinkPositions.has(args.position),'DAILY_IMAGE_LINK_ALREADY_ATTEMPTED');
+            state.imageLinkPositions.add(args.position);
+            const inspect=()=>({ready:true,...checkedImages(state).images[args.position]});
+            return {ok:true,proof:await inspectDailyImageLink({window:win,inspect})};
+          }
+          require(!state.imageDownload || state.imageDownload.state==='ENDED'
+            && args.position>state.imagePosition,'DAILY_IMAGE_DOWNLOAD_ALREADY_ATTEMPTED');
+          state.imagePosition=args.position;
+          state.imageDownload=new DailyImageDownload({window:win,inspect:()=>{
+            const checked=checkedImages(state);return {ready:true,...checked.images[state.imagePosition]};
+          }});
+          return {ok:true,...await state.imageDownload.open()};
+        }
+        require(action==='read' && state.imageDownload,'DAILY_IMAGE_DOWNLOAD_NOT_READY');
+        return {ok:true,...await state.imageDownload.next(args.offset)};
+      } catch(error){return {ok:false,code:error.dailyCode??'DAILY_IMAGE_DOWNLOAD_FAILED'};}
+    },
+    async resultVideo(job, action, offset) {
+      try {
+        const state=resultCheck;
+        require(state && same(state.job,jobCopy(job)), 'DAILY_VIDEO_BINDING_CHANGED');
+        if(action==='abort'){await state.videoDownload?.abort();return {ok:true};}
+        require(isVideo(state.job) && state.linkUnavailable===true
+          && state.video && !state.intervened, 'DAILY_VIDEO_BINDING_CHANGED');
+        if(action==='open'){
+          require(!state.videoDownload,'DAILY_VIDEO_DOWNLOAD_ALREADY_ATTEMPTED');
+          checkedVideo(state);
+          state.videoDownload=new DailyVideoDownload({window:win,inspect:()=>checkedVideo(state)});
+          return {ok:true,...await state.videoDownload.open()};
+        }
+        require(action==='read' && state.videoDownload,'DAILY_VIDEO_DOWNLOAD_NOT_READY');
+        return {ok:true,...await state.videoDownload.next(offset)};
+      } catch(error){return {ok:false,code:error.dailyCode??'DAILY_VIDEO_DOWNLOAD_FAILED'};}
+    },
+    async recheckClose(job, binding) {
+      try {
+        require(resultCheck && JSON.stringify(resultCheck.job) === JSON.stringify(jobCopy(job))
+          && resultCheck.chatUrl === binding.url && resultCheck.questionId === binding.question_id
+          && resultCheck.answerId === binding.answer_id, 'DAILY_VIDEO_BINDING_CHANGED');
+        require(!resultCheck.intervened, 'DAILY_PAGE_USER_INTERVENTION');
+        require(!resultCheck.videoDownload || ['ENDED','FAILED'].includes(resultCheck.videoDownload.state),
+          'DAILY_VIDEO_DOWNLOAD_ACTIVE');
+        require(!resultCheck.imageDownload || ['ENDED','FAILED'].includes(resultCheck.imageDownload.state),
+          'DAILY_IMAGE_DOWNLOAD_ACTIVE');
+        const p = page(resultCheck, {observing:true}), rows = resultRows(p,resultCheck);
+        empty({...p,busy:false}); currentNotices(p);
+        require(rows.length >= 1 && rows.length <= 2 && rows[0].id === binding.question_id
+          && (binding.answer_id === null || rows[1]?.id === binding.answer_id)
+          && rowRole(rows[0]) === 'user' && (!rows[1] || rowRole(rows[1]) === 'assistant')
+          && display(bodyText(rows[0])) === display(resultCheck.job.question)
+          && postedFiles(rows[0], resultCheck.job), 'DAILY_VIDEO_BINDING_CHANGED');
+        if (resultCheck.headAttempted) checkedVideo(resultCheck);
+        return {ok:true, read_only:true, close_safe:true};
+      } catch (error) { return {ok:false, code:error.dailyCode ?? 'DAILY_VIDEO_RECHECK_FAILED'}; }
+    },
+    async verifyVideoClose(job, binding) { return invoke(job, state => {
+      require(state.clicked && !state.videoDownload, 'DAILY_VIDEO_BINDING_CHANGED');
+      const p = page(state, {observing:true}), rows = afterAnchor(p, state.job);
+      empty({...p,busy:false}); currentNotices(p);
+      require(loc.href === binding.url && rows.length === 2 && rows[0].id === binding.question_id
+        && rows[1].id === binding.answer_id && rowRole(rows[0]) === 'user' && rowRole(rows[1]) === 'assistant'
+        && rows[0].getAttribute('data-complete') === 'true'
+        && display(bodyText(rows[0])) === display(state.job.question)
+        && postedFiles(rows[0], state.job), 'DAILY_VIDEO_BINDING_CHANGED');
+      return {ok:true, close_safe:true, page_cleanup_verified:false};
+    }); },
     async recoverVideo(job, binding, linkOnly = false) {
       try {
         require(!active && !inspectionBusy, 'DAILY_PAGE_ALREADY_IN_USE');
@@ -1446,7 +1872,7 @@ function createDailyPageAdapter({document: doc = globalThis.document,
     }); },
     async ready(job) { return invoke(job, state => readyState(state)); },
     async verifyParameters(job) { return invoke(job, state => {
-      require(isVideo(state.job) && state.job.files.length > 0
+      require((isVideo(state.job) || isImage(state.job)) && state.job.files.length > 0
         && ['READY', 'REFERENCE_PARAM_OPENING', 'REFERENCE_PARAM_CLOSING'].includes(state.phase),
       'DAILY_PAGE_NOT_PREPARED');
       if (state.phase === 'READY') {
@@ -1487,7 +1913,7 @@ function createDailyPageAdapter({document: doc = globalThis.document,
     }); },
     async submit(job) { return invoke(job, state => {
       require(state.phase === 'READY' && !state.clicked, 'DAILY_PAGE_SUBMIT_ALREADY_ATTEMPTED');
-      require(!isVideo(state.job) || !state.job.files.length || state.referenceParametersVerified,
+      require(!(isVideo(state.job) || isImage(state.job)) || !state.job.files.length || state.referenceParametersVerified,
         'DAILY_PAGE_REFERENCE_PARAMETERS_UNVERIFIED');
       const ready = readyState(state);
       if (!ready.ready) return {...ready, clicked: false};
@@ -1499,6 +1925,7 @@ function createDailyPageAdapter({document: doc = globalThis.document,
       return {ok: true, code: 'DAILY_PAGE_CLICKED', clicked: true};
     }); },
     async observe(job) { return invoke(job, state => {
+      require(win.navigator?.onLine !== false,'DAILY_RESULT_NETWORK_UNAVAILABLE');
       require(state.clicked, 'DAILY_PAGE_NO_SUBMIT_INTENT');
       const p = page(state, {observing: true}), rows = afterAnchor(p, state.job);
       if (!rows.length) return {ok: true, code: 'DAILY_PAGE_PENDING', submitted: false, complete: false};
@@ -1520,6 +1947,8 @@ function createDailyPageAdapter({document: doc = globalThis.document,
       const proof = {ok: true, code: 'DAILY_PAGE_SUBMITTED', submitted: true, complete: false,
         chat_url: state.chatUrl, question_id: user.id};
       const answer = rows[1];
+      require(!answer || !list(answer,'button').some(node=>visible(node)&&node.getAttribute('aria-label')==='Retry'),
+        'DAILY_PAGE_UPSTREAM_FAILED');
       let filesMatch;
       try { filesMatch = postedFiles(user, state.job); }
       catch (error) { return {...proof, ok: false, code: error.dailyCode ?? 'DAILY_PAGE_POSTED_FILES_UNVERIFIED'}; }
@@ -1528,7 +1957,18 @@ function createDailyPageAdapter({document: doc = globalThis.document,
           ? {...proof, ok: false, code: 'DAILY_PAGE_POSTED_FILES_MISSING'}
           : {...proof, pending_reason: 'posted_files_unconfirmed'};
       }
-      if (!answer || answer.getAttribute('data-complete') !== 'true' || p.busy) return proof;
+      if (!answer || answer.getAttribute('data-complete') !== 'true' || p.busy) {
+        if (answer) {
+          require(rowRole(answer) === 'assistant' && answer.id !== user.id, 'DAILY_PAGE_ANSWER_ASSOCIATION_INVALID');
+          const names = classes(answer, 'BotHeader_name__').filter(visible);
+          require(names.length <= 1 && (names.length === 0 && state.job.model.profile === 'nano'
+            || names.length === 1 && names[0].textContent.trim() === state.job.model.label), 'DAILY_PAGE_MODEL_CHANGED');
+          // A candidate for cross-document observation, not canonical stored
+          // submission evidence. The worker requires a sustained same pair.
+          return {...proof, pending_reason:isVideo(state.job)?'video_generating':'generating', pending_answer_id:answer.id};
+        }
+        return proof;
+      }
       require(rowRole(answer) === 'assistant' && answer.id !== user.id, 'DAILY_PAGE_ANSWER_ASSOCIATION_INVALID');
       const names = classes(answer, 'BotHeader_name__').filter(visible);
       require(names.length <= 1 && (names.length === 0 || names[0].textContent.trim() === state.job.model.label)
@@ -1538,7 +1978,7 @@ function createDailyPageAdapter({document: doc = globalThis.document,
         if (controls.length !== 1 || disabled(controls[0])) return proof;
       }
       if (isVideo(state.job)) {
-        const media = inspectDailyVideoResult(answer, visible);
+        const media = observeSubmittedVideo(state, user, answer);
         if (!media.ready) {
           // The observed player is lazy-loaded on entering the viewport. This
           // scroll reveals only the bound result; it does not play or resend.
@@ -1557,6 +1997,14 @@ function createDailyPageAdapter({document: doc = globalThis.document,
         // The resource URL never crosses into Native or a caller-supplied fetch.
         return {...proof, code: 'DAILY_PAGE_COMPLETE', complete: true, answer_id: answer.id,
           result_type: 'video', video: {mime: media.mime, width: media.width, height: media.height, duration: media.duration}};
+      }
+      if (isImage(state.job)) {
+        const media = inspectDailyImages(answer,visible);
+        if (!media.ready) return {...proof,pending_reason:'images_loading'};
+        require(!state.images || same(state.images,media.images), 'DAILY_IMAGE_SOURCE_CHANGED');
+        require(!state.answerId || state.answerId === answer.id, 'DAILY_PAGE_ANSWER_CHANGED');
+        state.images=media.images;state.questionId=user.id;state.answerId=answer.id;state.phase='COMPLETE';
+        return {...proof,code:'DAILY_PAGE_COMPLETE',complete:true,answer_id:answer.id,result_type:'images',images:media.images};
       }
       const body = bodyText(answer);
       if (!body.trim()) return proof;
@@ -1641,7 +2089,7 @@ function createDailyPageAdapter({document: doc = globalThis.document,
 
 return Object.freeze({createDailyPageAdapter:createDailyPageAdapter});
 })();
-// daily-content.mjs sha256 51df9b007fa17cb9e796d1458952b156813cd7e4bb66bdfb1c835cb38964821d
+// daily-content.mjs sha256 506c05cb9e9a8cfba418e52678e9c57f0621af5f274d045490769c35f914726d
 modules["daily-content.mjs"] = (()=>{
 const {DailyFileReceiver}=modules["daily-files.mjs"];
 const {createDailyPageAdapter}=modules["daily-page.mjs"];
@@ -1652,11 +2100,29 @@ function installDailyContent() {
   const key='__feishuPoeDailyPageV3';
   if (globalThis[key]) return;
   let current=null, receiver=null, selected=false, lastTask=null, recovery=false;
+  let resultCheckJob=null;
   const page=createDailyPageAdapter({document,window,location});
   const sameJob=value=>current && value?.task_id===current.task_id;
   const error=code=>({ok:false,code});
   const call=async(action,args)=>{
     try {
+      if (action==='video_recheck' || action==='result_check' || action==='image_result_check') {
+        if (current) return error('DAILY_PAGE_ALREADY_IN_USE');
+        resultCheckJob ??= structuredClone(args.job);
+        if (JSON.stringify(resultCheckJob)!==JSON.stringify(args.job)) return error('DAILY_PAGE_TASK_CHANGED');
+        return page.recheckVideo(resultCheckJob,args.binding,args.deadline_ms,action!=='video_recheck',action==='image_result_check');
+      }
+      if (resultCheckJob) {
+        if (['result_image_link','result_image_open','result_image_read','result_image_abort','result_image_retry'].includes(action)
+          && args.task_id===resultCheckJob.task_id)
+          return page.resultImage(resultCheckJob,action.slice('result_image_'.length),args);
+        if (['result_video_open','result_video_read','result_video_abort'].includes(action)
+          && args.task_id===resultCheckJob.task_id)
+          return page.resultVideo(resultCheckJob,action.slice('result_video_'.length),args.offset);
+        if (!['video_recheck_close','result_check_close'].includes(action) || args.task_id!==resultCheckJob.task_id)
+          return error('DAILY_VIDEO_RECHECK_READ_ONLY');
+        return page.recheckClose(resultCheckJob,args.binding);
+      }
       if (action==='inspect_existing_video') {
         if (current) return error('DAILY_PAGE_ALREADY_IN_USE');
         return page.inspectExistingVideo(args.binding,args.deadline_ms);
@@ -1703,6 +2169,7 @@ function installDailyContent() {
       }
       if (['prepare','fill','ready','submit','observe'].includes(action)) return page[action](current);
       if (action==='verify_parameters') return page.verifyParameters(current);
+      if (action==='verify_video_close' || action==='verify_result_close') return page.verifyVideoClose(current,args.binding);
       if (action==='video_link') return page.videoLink(current);
       if (action==='video_open') return page.videoOpen(current);
       if (action==='video_read') return page.videoRead(current,args.offset);

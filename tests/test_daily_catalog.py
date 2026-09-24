@@ -11,13 +11,16 @@ class DailyCatalogTests(unittest.TestCase):
     def setUp(self):
         self.models = json.loads((Path(__file__).resolve().parents[1] / 'config/models.example.json').read_text())
 
-    def test_five_observed_models_have_distinct_supported_parameters(self):
+    def test_observed_text_models_have_distinct_supported_parameters(self):
         expected = {
             'GPT-5.4-Nano': {'web_search', 'verbosity', 'reasoning_effort'},
             'Claude-Fable-5.1': {'web_search', 'reasoning_effort', 'show_reasoning'},
             'Gemini-3.8-Flash': {'web_search', 'thinking_level'},
             'Grok-4.6': {'web_search', 'reasoning_effort'},
             'muse-spark-1-1': {'web_search', 'reasoning_effort'},
+            'Grok-4.7': {'web_search', 'reasoning_effort'},
+            'GPT-6-Astra': {'web_search', 'reasoning_effort'},
+            'Claude-Opus-5.5': {'web_search', 'reasoning_effort', 'show_reasoning'},
         }
         catalog = DailyCatalog(self.models)
         self.assertEqual({mid for mid,m in catalog.entries.items() if m['enabled']}, set(expected))
@@ -58,7 +61,7 @@ class DailyCatalogTests(unittest.TestCase):
                         {**catalog.defaults(mid), 'temperature': 'low'}):
                 with self.subTest(mid=mid, bad=bad), self.assertRaisesRegex(BridgeError, 'MODEL_PARAMETERS_INVALID'):
                     catalog.validate(mid, bad)
-        for mid in ('Grok-4.6', 'muse-spark-1-1'):
+        for mid in ('Grok-4.6', 'Grok-4.7', 'muse-spark-1-1'):
             with self.assertRaisesRegex(BridgeError, 'MODEL_PARAMETERS_INVALID'):
                 catalog.validate(mid, {**catalog.defaults(mid), 'reasoning_effort': 'max'})
 
@@ -82,7 +85,7 @@ class DailyCatalogTests(unittest.TestCase):
             for ratio in ('16:9','9:16'):
                 self.assertEqual(catalog.validate(entry['id'],
                     {'task':'Auto','resolution':resolution,'aspect_ratio':ratio})['resolution'], resolution)
-        self.assertEqual(len(self.models), 6)
+        self.assertEqual(len(self.models), 10)
         self.assertFalse(next(m for m in self.models if m['id']==entry['id'])['enabled'])
 
     def test_omni_references_edits_and_native_aliases_are_not_declared_business_options(self):

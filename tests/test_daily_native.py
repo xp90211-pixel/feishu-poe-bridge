@@ -112,6 +112,25 @@ class DailyNativeTests(unittest.TestCase):
             self.call('fail',task_id=job['task_id'],code='SYNTHETIC_CHECK_END')
             self.call('cleaned',**bound,tab_closed=False)
 
+    def test_new_model_queue_waits_for_actual_new_native_capability(self):
+        from bridge.daily_image_results import SCHEMA
+        from bridge.daily_model_support import CAPABILITY
+        self.f.use_current_catalog()
+        sid=self.f.message('new-model synthetic probe')['session_id'];self.f.deliver()
+        self.f.select_model(sid,'Grok-4.7')
+        self.assertEqual(self.f.service.accept_card(self.f.callback(sid))['toast']['type'],'success')
+        self.f.deliver()
+        self.assertIsNone(self.call('poll',tab_id=17)['job'])
+        self.assertEqual(self.f.row('SELECT state FROM tasks')['state'],'QUEUED')
+        self.host.close()
+        with self.f.store.transaction() as c:c.executescript(SCHEMA)
+        self.health(models_capability=CAPABILITY)
+        self.host=DailyNativeHost(self.root,'chrome-extension://'+'a'*32+'/')
+        self.addCleanup(self.host.close);self.session=None
+        self.assertEqual(self.call('hello',models_capability=CAPABILITY)['models_capability'],CAPABILITY)
+        job=self.call('poll',tab_id=17)['job']
+        self.assertEqual(job['model']['id'],'Grok-4.7')
+
     def test_dirty_reconnect_reports_exact_terminal_state_without_repeating_failure_receipt(self):
         self.claim()
         self.call('fail',task_id=self.job['task_id'],code='DAILY_READY_TIMEOUT')
