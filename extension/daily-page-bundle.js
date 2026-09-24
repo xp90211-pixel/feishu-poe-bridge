@@ -851,7 +851,7 @@ class DailyImageDownload {
 
 return Object.freeze({inspectDailyImages:inspectDailyImages,inspectDailyImageLink:inspectDailyImageLink,DailyImageDownload:DailyImageDownload});
 })();
-// daily-page.mjs sha256 2688992ad966c0a4c8f03970eefbbc8ac1e028881161882e30617eaa1554bd5b
+// daily-page.mjs sha256 a4bc31a358d48b109938620e757a444caa4e274c1d84b94f9d4daea0a5201c88
 modules["daily-page.mjs"] = (()=>{
 // Ordinary daily path. Selectors are reused from the historical Poe adapters;
 // this module and fixtures do not establish current upstream compatibility.
@@ -1766,6 +1766,26 @@ function createDailyPageAdapter({document: doc = globalThis.document,
         if (download) inspectionBusy = false;
       }
     },
+    async verifyUnbound(job) {
+      try {
+        require(!inspectionBusy && !resultCheck, 'DAILY_PAGE_TASK_BUSY');
+        // Read-only geometry/history proof does not validate or dispatch the
+        // rejected question. Never normalize it into an executable job.
+        const copy = jobCopy({...job, question:'Read-only preparation cleanup.'});
+        if (active) {
+          require(active.signature === JSON.stringify(jobCopy(job)) && active.phase === 'INSPECTED'
+            && !active.clicked && !active.filesAttempted && !active.panelOpening && !active.ownsText,
+          'DAILY_PREBIND_PAGE_CHANGED');
+        }
+        const state = active ?? {job:copy,phase:'INSPECTED',clicked:false,panelOpening:false,intervened:false};
+        const p = page(state);
+        afterAnchor(p, copy, true); empty(p); currentNotices(p);
+        require(disabled(p.send), 'DAILY_PREBIND_PAGE_CHANGED');
+        if (active) for (const type of events) doc.removeEventListener(type, intervention, true);
+        active = null;
+        return {ok:true,code:'DAILY_PREBIND_EMPTY_VERIFIED',empty:true,read_only:true};
+      } catch(error) {return {ok:false,code:error.dailyCode ?? 'DAILY_PREBIND_PAGE_UNVERIFIED'};}
+    },
     async inspect(job) {
       try {
         require(!inspectionBusy, 'DAILY_PAGE_TASK_BUSY');
@@ -2089,7 +2109,7 @@ function createDailyPageAdapter({document: doc = globalThis.document,
 
 return Object.freeze({createDailyPageAdapter:createDailyPageAdapter});
 })();
-// daily-content.mjs sha256 506c05cb9e9a8cfba418e52678e9c57f0621af5f274d045490769c35f914726d
+// daily-content.mjs sha256 0b82b5b439537a817a707ade87be9226a300e13b42973269952001757f96252e
 modules["daily-content.mjs"] = (()=>{
 const {DailyFileReceiver}=modules["daily-files.mjs"];
 const {createDailyPageAdapter}=modules["daily-page.mjs"];
@@ -2126,6 +2146,13 @@ function installDailyContent() {
       if (action==='inspect_existing_video') {
         if (current) return error('DAILY_PAGE_ALREADY_IN_USE');
         return page.inspectExistingVideo(args.binding,args.deadline_ms);
+      }
+      if (action==='prebind_empty') {
+        if (receiver || selected || recovery || current && JSON.stringify(current)!==JSON.stringify(args.job))
+          return error('DAILY_PREBIND_PAGE_CHANGED');
+        const result=await page.verifyUnbound(args.job);
+        if (result.ok) current=null;
+        return result;
       }
       if (action==='recovery_init' || action==='link_review_init') {
         if (current) return error('DAILY_PAGE_ALREADY_IN_USE');

@@ -59,6 +59,87 @@ class DailyNativeTests(unittest.TestCase):
     def prepared(self):
         self.call('prepared',**self.bound,parameters=self.job['parameters'])
 
+    def reconnect_prebind(self):
+        self.host.close()
+        self.host=DailyNativeHost(self.root,'chrome-extension://'+'a'*32+'/')
+        self.addCleanup(self.host.close);self.session=None
+        return self.call('hello',prebind_capability='daily-prebind-cleanup-v1')
+
+    def release_prebind(self, job, **changes):
+        fields={'task_id':job['task_id'],'tab_id':17,'document_id':'verified-empty-document',
+                'url':job['target_url'],'proof':{'code':'DAILY_PREBIND_EMPTY_VERIFIED','empty':True,'read_only':True}}
+        return self.call('prebind_release',**{**fields,**changes})
+
+    def test_prebind_failure_releases_only_verified_empty_page_and_allows_another_topic(self):
+        self.assertTrue(self.reconnect_prebind()['prebind_recovery_available'])
+        self.f.start();job=self.call('poll',tab_id=17)['job']
+        failed=self.call('fail',task_id=job['task_id'],code='DAILY_PAGE_JOB_INVALID')
+        self.assertTrue(failed['prebind_recovery'])
+        self.assertTrue(self.release_prebind(job)['released'])
+        self.assertEqual(self.f.row('SELECT clean FROM daily_executor')['clean'],1)
+        self.assertEqual(self.f.row('SELECT state FROM tasks WHERE id=?',(job['task_id'],))['state'],'FAILED')
+        self.assertEqual(self.f.row('SELECT error_code FROM daily_jobs WHERE task_id=?',(job['task_id'],))['error_code'],'DAILY_PAGE_JOB_INVALID')
+        self.f.start('bob')
+        second=self.call('poll',tab_id=17)['job']
+        self.assertNotEqual(second['task_id'],job['task_id'])
+
+    def test_recovered_unbound_claim_is_failed_once_never_requeued_for_automatic_submission(self):
+        self.reconnect_prebind();self.f.start();job=self.call('poll',tab_id=17)['job']
+        # Model a process exit before close() can write its failure result.
+        self.host.job=None
+        hello=self.reconnect_prebind()
+        self.assertTrue(hello['dirty']['prebind_recovery'])
+        self.assertEqual(hello['dirty']['task_state'],'QUEUED')
+        self.assertTrue(self.release_prebind(job,url='https://poe.com/')['released'])
+        self.assertEqual(self.f.row('SELECT state FROM tasks')['state'],'FAILED')
+        self.assertEqual(self.f.row('SELECT error_code FROM daily_jobs')['error_code'],'DAILY_PREBIND_INTERRUPTED')
+        self.assertIsNone(self.call('poll',tab_id=17)['job'])
+        self.assertIsNone(self.reconnect_prebind()['dirty'])
+        self.assertIsNone(self.call('poll',tab_id=17)['job'])
+        self.assertEqual(self.f.row("SELECT COUNT(*) n FROM daily_outbox WHERE purpose='execution_error'")['n'],1)
+
+    def test_bind_committed_ack_lost_and_intent_can_never_use_prebind_release(self):
+        for submitted in (False,True):
+            with self.subTest(submitted=submitted):
+                self.reconnect_prebind();self.claim('alice' if not submitted else 'bob')
+                if submitted:
+                    self.prepared();self.call('intent',**self.bound)
+                result=self.call('fail',task_id=self.job['task_id'],code='DAILY_NATIVE_INTERRUPTED')
+                self.assertFalse(result['prebind_recovery'])
+                with self.assertRaisesRegex(BridgeError,'DAILY_PREBIND_STATE_CHANGED'):
+                    self.release_prebind(self.job)
+                self.assertEqual(self.f.row('SELECT clean FROM daily_executor')['clean'],0)
+                if not submitted:
+                    self.call('cleaned',**self.bound,tab_closed=False)
+
+    def test_prebind_rejects_wrong_tab_url_proof_and_ordinary_cleanup_without_mutation(self):
+        self.reconnect_prebind();self.f.start();job=self.call('poll',tab_id=17)['job']
+        self.call('fail',task_id=job['task_id'],code='DAILY_TARGET_NOT_READY')
+        for changes,code in (({'tab_id':18},'DAILY_PREBIND_TAB_CHANGED'),
+                             ({'url':'https://poe.com/Grok-4.7'},'DAILY_PREBIND_URL_CHANGED'),
+                             ({'proof':{'code':'DAILY_PREBIND_EMPTY_VERIFIED','empty':1,'read_only':True}},'DAILY_PREBIND_PROOF_INVALID'),
+                             ({'document_id':''},'DAILY_PREBIND_PROOF_INVALID')):
+            with self.assertRaisesRegex(BridgeError,code):self.release_prebind(job,**changes)
+        with self.assertRaisesRegex(BridgeError,'DAILY_PREBIND_RECOVERY_REQUIRED'):
+            self.call('cleaned',task_id=job['task_id'],tab_id=17,document_id=None,tab_closed=True)
+        self.assertEqual(self.f.row('SELECT clean FROM daily_executor')['clean'],0)
+        self.assertIsNone(self.f.row("SELECT value FROM runtime_health WHERE key LIKE 'daily_prebind_release:%'"))
+
+    def test_prebind_release_commit_with_lost_ack_is_not_repeated_on_new_native(self):
+        self.reconnect_prebind();self.f.start();job=self.call('poll',tab_id=17)['job']
+        self.call('fail',task_id=job['task_id'],code='DAILY_CLIENT_FAILED')
+        self.release_prebind(job)  # Commit succeeds; assume its reply was lost.
+        hello=self.reconnect_prebind()
+        self.assertIsNone(hello['dirty']);self.assertIsNone(self.call('poll',tab_id=17)['job'])
+        with self.assertRaisesRegex(BridgeError,'DAILY_PREBIND_STATE_CHANGED'):self.release_prebind(job)
+        self.assertEqual(self.f.row("SELECT COUNT(*) n FROM daily_outbox WHERE purpose='execution_error'")['n'],1)
+
+    def test_old_native_capability_cannot_release_an_unbound_page(self):
+        self.f.start();job=self.call('poll',tab_id=17)['job']
+        self.call('fail',task_id=job['task_id'],code='DAILY_CLIENT_FAILED')
+        with self.assertRaisesRegex(BridgeError,'DAILY_PREBIND_CAPABILITY_UNSUPPORTED'):self.release_prebind(job)
+        self.assertNotIn('prebind_recovery',self.host.dirty())
+
     def submitted(self,url='https://poe.com/chat/Abcdef1234'):
         self.prepared()
         permit=self.call('intent',**self.bound)['permit']
@@ -113,7 +194,6 @@ class DailyNativeTests(unittest.TestCase):
             self.call('cleaned',**bound,tab_closed=False)
 
     def test_new_model_queue_waits_for_actual_new_native_capability(self):
-        from bridge.daily_image_results import SCHEMA
         from bridge.daily_model_support import CAPABILITY
         self.f.use_current_catalog()
         sid=self.f.message('new-model synthetic probe')['session_id'];self.f.deliver()
@@ -123,13 +203,66 @@ class DailyNativeTests(unittest.TestCase):
         self.assertIsNone(self.call('poll',tab_id=17)['job'])
         self.assertEqual(self.f.row('SELECT state FROM tasks')['state'],'QUEUED')
         self.host.close()
-        with self.f.store.transaction() as c:c.executescript(SCHEMA)
+        self.assertFalse(self.host.image_results.enabled)
         self.health(models_capability=CAPABILITY)
         self.host=DailyNativeHost(self.root,'chrome-extension://'+'a'*32+'/')
         self.addCleanup(self.host.close);self.session=None
         self.assertEqual(self.call('hello',models_capability=CAPABILITY)['models_capability'],CAPABILITY)
         job=self.call('poll',tab_id=17)['job']
         self.assertEqual(job['model']['id'],'Grok-4.7')
+
+    def test_three_text_models_execute_without_image_migration_but_require_live_handshake(self):
+        from bridge.daily_model_support import CAPABILITY,require_ready
+        self.f.use_current_catalog();self.host.close();self.health(models_capability=CAPABILITY)
+        self.host=DailyNativeHost(self.root,'chrome-extension://'+'a'*32+'/')
+        self.addCleanup(self.host.close);self.session=None;self.call('hello',models_capability=CAPABILITY)
+        self.assertFalse(self.host.image_results.enabled)
+        for i,mid in enumerate(('Grok-4.7','GPT-6-Astra','Claude-Opus-5.5')):
+            user='user-'+str(i);sid=self.f.message('only synthetic text',user=user)['session_id'];self.f.deliver()
+            callback=self.f.callback(sid,'model',operator=user);callback['event']['action']['option']=mid
+            self.assertEqual(self.f.service.accept_card(callback)['toast']['type'],'success')
+            self.assertEqual(self.f.service.accept_card(self.f.callback(sid,operator=user))['toast']['type'],'success')
+            self.f.deliver();self.job=self.call('poll',tab_id=17)['job']
+            self.assertEqual(self.job['model']['id'],mid)
+            self.bound={'task_id':self.job['task_id'],'tab_id':17,'document_id':'text-document-'+str(i)}
+            self.call('bind',**self.bound,url=self.job['target_url']);self.prepared()
+            self.health(models_capability=None)
+            with self.assertRaisesRegex(BridgeError,'MODEL_CAPABILITY_NOT_READY'):self.call('intent',**self.bound)
+            self.health(models_capability=CAPABILITY)
+            permit=self.call('intent',**self.bound)['permit']
+            self.call('submitted',**self.bound,permit=permit,chat_url='https://poe.com/chat/Abcdef123'+str(i),question_id='message-101')
+            self.call('complete',**self.bound,permit=permit,question_id='message-101',answer_id='message-102',answer='synthetic result')
+            self.call('cleaned',**self.bound,tab_closed=False);self.f.deliver()
+        with self.f.store.connect() as c:
+            native=json.loads(c.execute("SELECT value FROM runtime_health WHERE key='daily_native'").fetchone()[0])
+            self.assertEqual(native['models_capability'],CAPABILITY)
+            with self.assertRaisesRegex(BridgeError,'IMAGE_MIGRATION_REQUIRED'):
+                require_ready(c,{'id':'GPT-Image-2.5-Sunburst','profile':'sunburst-image-v1'},live=True)
+        self.assertIsNone(self.f.row("SELECT 1 FROM meta WHERE key LIKE 'daily_image%_schema'"))
+
+    def test_unmigrated_legacy_image_queue_cannot_block_new_text_model(self):
+        from bridge.daily_model_support import CAPABILITY
+        self.f.use_current_catalog()
+        sid=self.f.message('legacy synthetic image')['session_id'];self.f.deliver();self.f.select_model(sid,'Grok-4.7')
+        self.f.service.accept_card(self.f.callback(sid));self.f.deliver()
+        old=self.f.row('SELECT id,snapshot FROM tasks');snap=json.loads(old['snapshot'])
+        snap['model'].update(id='GPT-Image-2.5-Sunburst',profile='sunburst-image-v1')
+        # A retained old queued snapshot is not new intake authorization.
+        with self.f.store.transaction() as c:c.execute('UPDATE tasks SET snapshot=? WHERE id=?',(json.dumps(snap),old['id']))
+        from bridge.daily_browser_wake import DailyBrowserWake
+        from bridge.daily_config import DailyConfig
+        wake=DailyBrowserWake(self.f.store,self.f.catalog,DailyConfig('app','tenant','a'*32))
+        with self.f.store.connect() as c:self.assertFalse(wake.demand(c))
+        self.f.message('/new',thread_id='omt_'+sid);self.f.deliver()
+        second=self.f.message('new text model')['session_id'];self.f.deliver();self.f.select_model(second,'GPT-6-Astra')
+        self.f.service.accept_card(self.f.callback(second));self.f.deliver()
+        with self.f.store.connect() as c:self.assertTrue(wake.demand(c))
+        self.host.close();self.health(models_capability=CAPABILITY)
+        self.host=DailyNativeHost(self.root,'chrome-extension://'+'a'*32+'/')
+        self.addCleanup(self.host.close);self.session=None;self.call('hello',models_capability=CAPABILITY)
+        job=self.call('poll',tab_id=17)['job']
+        self.assertEqual(job['model']['id'],'GPT-6-Astra')
+        self.assertEqual(self.f.store.task(old['id'])['state'],'QUEUED')
 
     def test_dirty_reconnect_reports_exact_terminal_state_without_repeating_failure_receipt(self):
         self.claim()
@@ -260,7 +393,7 @@ class DailyNativeTests(unittest.TestCase):
         patch=self.f.row("SELECT o.content,d.reply_to FROM outbox o JOIN daily_outbox d ON d.id=o.id "
                         "WHERE d.purpose=? ORDER BY o.rowid DESC LIMIT 1",('update_card:'+card['id'],))
         self.assertEqual(patch['reply_to'],card['message_id'])
-        self.assertIn('上一题已完成',patch['content'])
+        self.assertIn('上一题的全部回复已送达',patch['content'])
         self.assertNotIn('取消这条排队问题',patch['content'])
         self.assertEqual(self.f.row("SELECT COUNT(*) n FROM daily_outbox WHERE purpose='answer'")['n'],1)
 

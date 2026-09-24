@@ -13,7 +13,8 @@ function fixture({paused=false}={}){
   class Controller{constructor(options){this.options=options;}
     async restore(){assert.equal(this.options.otherBusy(),false);restored++;}}
   const remember=async()=>{remembered++;};
-  return {api,events,handlers,session,local,Controller,remember,get restored(){return restored;},get remembered(){return remembered;}};
+  const maintenance={ready:async()=>true,installed:async()=>{}};
+  return {api,events,handlers,session,local,Controller,remember,maintenance,get restored(){return restored;},get remembered(){return remembered;}};
 }
 
 test('headful install registers all wake events synchronously without a business consumer',async()=>{

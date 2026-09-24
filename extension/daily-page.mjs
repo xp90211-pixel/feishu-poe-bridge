@@ -911,6 +911,26 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
         if (download) inspectionBusy = false;
       }
     },
+    async verifyUnbound(job) {
+      try {
+        require(!inspectionBusy && !resultCheck, 'DAILY_PAGE_TASK_BUSY');
+        // Read-only geometry/history proof does not validate or dispatch the
+        // rejected question. Never normalize it into an executable job.
+        const copy = jobCopy({...job, question:'Read-only preparation cleanup.'});
+        if (active) {
+          require(active.signature === JSON.stringify(jobCopy(job)) && active.phase === 'INSPECTED'
+            && !active.clicked && !active.filesAttempted && !active.panelOpening && !active.ownsText,
+          'DAILY_PREBIND_PAGE_CHANGED');
+        }
+        const state = active ?? {job:copy,phase:'INSPECTED',clicked:false,panelOpening:false,intervened:false};
+        const p = page(state);
+        afterAnchor(p, copy, true); empty(p); currentNotices(p);
+        require(disabled(p.send), 'DAILY_PREBIND_PAGE_CHANGED');
+        if (active) for (const type of events) doc.removeEventListener(type, intervention, true);
+        active = null;
+        return {ok:true,code:'DAILY_PREBIND_EMPTY_VERIFIED',empty:true,read_only:true};
+      } catch(error) {return {ok:false,code:error.dailyCode ?? 'DAILY_PREBIND_PAGE_UNVERIFIED'};}
+    },
     async inspect(job) {
       try {
         require(!inspectionBusy, 'DAILY_PAGE_TASK_BUSY');

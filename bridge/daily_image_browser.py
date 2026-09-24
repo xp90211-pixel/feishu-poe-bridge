@@ -215,6 +215,7 @@ class BrowserImageReads:
                         and proof['mime'] in MIMES and type(proof['checked_at_ms']) is int
                         and 0 <= self.clock()*1000-proof['checked_at_ms'] <= 30000,'DAILY_IMAGE_LINK_UNVERIFIED')
                 content=image_link_text(delivery['position'], image['source_url'])
+                c.execute('UPDATE daily_image_deliveries SET error_code=NULL WHERE outbox_id=?',(row['outbox_id'],))
                 c.execute('UPDATE daily_image_reads SET mime=? WHERE outbox_id=?',(proof['mime'],row['outbox_id']))
             else:
                 require(set(proof)=={'available','code'} and proof['code']=='DAILY_IMAGE_PUBLIC_LINK_UNAVAILABLE',

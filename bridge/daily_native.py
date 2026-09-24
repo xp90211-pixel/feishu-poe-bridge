@@ -7,7 +7,7 @@ import uuid
 
 from .attachment_stream import AttachmentStream
 from .daily_config import load_daily_config
-from .daily_execution import DailyExecution, DOCUMENT, TOKEN, matches
+from .daily_execution import DailyExecution, DOCUMENT, TOKEN, matches, PREBIND_CAPABILITY
 from .daily_files import restore_batch
 from .daily_store import DailyStore, encoded, require
 from .daily_status import stop_requested
@@ -49,6 +49,9 @@ class DailyNativeHost:
         self.link_recovery = False
         self.wait_capability = None
         self.models_capability = None
+        self.prebind_capability = None
+        self.close_capability = None
+        self.maintenance_worker = None
         if headless_gate is None:
             from .daily_headless_lifecycle import native_gate
             headless_gate = native_gate(self.root, clock=clock)
@@ -63,8 +66,12 @@ class DailyNativeHost:
                'reference_capability':self.reference_capability if self.video_results.enabled else None,
                'link_capability':self.link_capability if self.video_results.enabled else None,
                'gateway_run_id':self.run_id,'poe_page_state':'CHECKED_PER_TASK_ONLY'}
-        value['models_capability'] = self.models_capability if self.image_results.enabled else None
+        value['models_capability'] = self.models_capability
         value['image_capability'] = self.image_capability if self.image_reads.enabled else None
+        value['prebind_capability'] = self.prebind_capability
+        value['close_capability'] = self.close_capability
+        if self.maintenance_worker:
+            value['maintenance'] = self.maintenance_worker
         if self.wait_capability:
             value.update(wait_capability=self.wait_capability, result_wait_available=self.seq>1)
         with self.store.transaction() as c:
@@ -121,6 +128,9 @@ class DailyNativeHost:
                   and job['job_document_id'] is None and job['job_tab_id'] is None
                   and matches(DOCUMENT,row['document_id']) and type(row['tab_id']) is int)
         result = {**row,'task_state':job['state'],'requeued_before_intent':requeued}
+        if self.prebind_capability:
+            with closing(self.store.connect()) as c:
+                result['prebind_recovery'] = self.execution.unbound(c, row['task_id']) is not None
         if self.wait_capability:
             from .daily_answer_wait import resumable, read
             with closing(self.store.connect()) as c:
@@ -144,6 +154,7 @@ class DailyNativeHost:
     def respond(self,obj):
         require(not self.closed and type(obj) is dict,'DAILY_NATIVE_CLOSED')
         extras={'hello':set(),'poll':{'tab_id'},'bind':{'task_id','document_id','tab_id','url'},
+                'prebind_release':{'task_id','tab_id','document_id','url','proof'},
                 'image_poll':{'task_id','reader'},'image_reader':{'transfer_id','event','reader'},
                 'image_begin':{'transfer_id','reader','image','mime','declared_size'},
                 'image_link':{'transfer_id','reader','proof'},
@@ -157,6 +168,7 @@ class DailyNativeHost:
                 'wait_reader':{'task_id','event','reader'},
                 'wait_complete':{'task_id','reader','proof'},
                 'wait_delivery':{'task_id'},'wait_release':{'task_id'},
+                'wait_close':{'task_id','role','stage','document','binding'},
                 'wait_video_begin':{'task_id','reader','proof'},
                 'wait_video_chunk':{'task_id','reader','transfer_id','offset','data'},
                 'wait_video_end':{'task_id','reader','transfer_id','size'},
@@ -173,10 +185,27 @@ class DailyNativeHost:
                 'video_end':{'task_id','document_id','tab_id','transfer_id','size'},
                 'fail':{'task_id','code'},'cleaned':{'task_id','tab_id','document_id','tab_closed'},
                 'peek':set(),'login_begin':set(),'login_report':{'check_id','report'},
-                'headless_shutdown':set(),'headless_quiesce':set(),'ping':set(),'stop':set()}
+                'headless_shutdown':set(),'headless_quiesce':set(),'ping':set(),'stop':set(),
+                'maintenance_begin':{'request_id'},'maintenance_observe':{'request_id'},
+                'maintenance_receipt':{'request_id'}}
         action=obj.get('action')
         require(type(action) is str and action in extras,'DAILY_NATIVE_ACTION_INVALID')
         expected={'v','action','seq','session'}|extras[action]
+        if action in ('hello','maintenance_observe') and 'maintenance' in obj:
+            from .daily_extension_maintenance import validate_worker
+            expected.add('maintenance')
+            require(self.headless_gate is not None, 'DAILY_MAINTENANCE_CAPABILITY_REQUIRED')
+            validate_worker(obj['maintenance'])
+            if action=='maintenance_observe':
+                require(self.maintenance_worker and all(obj['maintenance'][key]==self.maintenance_worker[key]
+                        for key in ('worker_id','build')), 'DAILY_MAINTENANCE_WORKER_CHANGED')
+        if action=='hello' and 'close_capability' in obj:
+            from .daily_answer_wait import CLOSE_CAPABILITY
+            expected.add('close_capability')
+            require(obj['close_capability']==CLOSE_CAPABILITY,'DAILY_WAIT_CLOSE_CAPABILITY_UNSUPPORTED')
+        if action=='hello' and 'prebind_capability' in obj:
+            expected.add('prebind_capability')
+            require(obj['prebind_capability']==PREBIND_CAPABILITY, 'DAILY_PREBIND_CAPABILITY_UNSUPPORTED')
         if action=='hello' and 'image_capability' in obj:
             expected.add('image_capability')
             # Keep the previous worker available for ordinary text service
@@ -223,16 +252,23 @@ class DailyNativeHost:
             self.link_capability=obj.get('link_capability')
             self.wait_capability=obj.get('wait_capability')
             self.models_capability=obj.get('models_capability')
+            self.prebind_capability=obj.get('prebind_capability')
+            self.close_capability=obj.get('close_capability')
+            self.maintenance_worker=obj.get('maintenance')
             self.image_capability=obj.get('image_capability')
             self.lock.__enter__();self.owned=True
             self.run_id=value['run_id'];self.session=uuid.uuid4().hex
+            from .daily_extension_maintenance import blocked
+            with closing(self.store.connect()) as c:maintenance_control=blocked(c)
             # The lock proves the preceding Native process has ended. It does
             # not prove its browser page is clean; dirty() remains mandatory.
-            self.store.recover_execution()
+            if not maintenance_control:self.store.recover_execution()
             reply={'session':self.session,'run_id':self.run_id,'dirty':self.dirty()}
+            reply['prebind_recovery_available']=self.prebind_capability==PREBIND_CAPABILITY
+            reply['result_close_available']=self.close_capability is not None
             reply['image_browser_available']=bool(self.image_reads.enabled and self.image_capability==IMAGE_BROWSER_CAPABILITY
                                                   and value.get('image_capability')==IMAGE_BROWSER_CAPABILITY)
-            if reply['image_browser_available']:
+            if reply['image_browser_available'] and not maintenance_control:
                 with closing(self.store.connect()) as c: active_image=self.image_reads.active(c)
                 if active_image:
                     # A disconnected read is never an uncertain upload. Keep
@@ -242,10 +278,10 @@ class DailyNativeHost:
                     with closing(self.store.connect()) as c:
                         reply['image_read']=self.image_reads.offer(c,self.image_reads.active(c))
             if self.models_capability:
-                reply['models_capability'] = MODELS_CAPABILITY if self.image_results.enabled and value.get('models_capability')==MODELS_CAPABILITY else None
+                reply['models_capability'] = MODELS_CAPABILITY if value.get('models_capability')==MODELS_CAPABILITY else None
             if self.wait_capability:
                 reply['result_wait_available']=True
-                if reply['dirty'] and reply['dirty'].get('result_wait'):
+                if not maintenance_control and reply['dirty'] and reply['dirty'].get('result_wait'):
                     from .daily_answer_wait import resume
                     reply['dirty']['result_wait']=resume(self.store,reply['dirty']['task_id'],self.clock())
                     self.job=dict(self.store.task(reply['dirty']['task_id']))
@@ -256,7 +292,9 @@ class DailyNativeHost:
                 from .daily_headless import stop_requested as headless_stop
                 with closing(self.store.connect()) as c:
                     reply['headless_stop_requested']=headless_stop(c,self.headless_gate.config,self.headless_gate.context)
-            if self.link_capability and self.video_results.enabled and reply['dirty'] is None:
+                    from .daily_extension_maintenance import offer
+                    reply['maintenance']=offer(c,self.headless_gate,self.run_id,self.maintenance_worker)
+            if not maintenance_control and self.link_capability and self.video_results.enabled and reply['dirty'] is None:
                 from .daily_video_links import pending_link, link_job
                 with closing(self.store.connect()) as c: saved=pending_link(self.store,c)
                 if saved:
@@ -268,6 +306,11 @@ class DailyNativeHost:
         else:
             require(self.owned and obj['session']==self.session,'DAILY_NATIVE_SESSION_CHANGED')
             health=self.health()
+            from .daily_extension_maintenance import blocked
+            with closing(self.store.connect()) as c:
+                require(not blocked(c) or action in ('peek','login_begin','login_report','headless_shutdown',
+                        'headless_quiesce','maintenance_begin','maintenance_observe','maintenance_receipt',
+                        'ping','stop'), 'DAILY_EXTENSION_MAINTENANCE')
             if self.image_transfer:
                 require(action.startswith('image_') and action!='image_poll' or action=='ping', 'DAILY_IMAGE_READ_ONLY')
             if self.job and self.wait_capability:
@@ -322,6 +365,22 @@ class DailyNativeHost:
                     else:
                         self.image_reads.release(self.image_transfer,obj['reader'],closed=obj['closed'])
                         self.image_transfer=None;reply={'released':True}
+            elif action=='maintenance_receipt':
+                from .daily_extension_maintenance import terminal_receipt
+                require(self.headless_gate is not None and self.maintenance_worker is not None,
+                        'DAILY_MAINTENANCE_CAPABILITY_REQUIRED')
+                with closing(self.store.connect()) as c:
+                    reply=terminal_receipt(c,self.headless_gate.config,obj['request_id'])
+            elif action in ('maintenance_begin','maintenance_observe'):
+                from .daily_extension_maintenance import begin, observe, validate_worker
+                require(self.headless_gate is not None and self.job is None and self.dirty() is None,
+                        'DAILY_EXECUTOR_CLEANUP_REQUIRED')
+                validate_worker(self.maintenance_worker)
+                worker=obj.get('maintenance',self.maintenance_worker)
+                with self.store.transaction() as c:
+                    reply=(begin if action=='maintenance_begin' else observe)(c,self.headless_gate,self.run_id,
+                        worker,obj['request_id'],self.clock(),root=self.root)
+                self.maintenance_worker=worker
             elif action in ('peek','login_begin','login_report','headless_shutdown','headless_quiesce'):
                 require(self.headless_gate is not None,'DAILY_HEADLESS_CAPABILITY_REQUIRED')
                 require(self.job is None and self.dirty() is None,'DAILY_EXECUTOR_CLEANUP_REQUIRED')
@@ -329,9 +388,9 @@ class DailyNativeHost:
                     require(self.image_reads.active(c) is None,'DAILY_IMAGE_CLEANUP_REQUIRED')
                     if action=='peek':
                         row=self.store.next_eligible(c,
-                            allow_images=not self.image_reads.enabled or self.image_capability==IMAGE_BROWSER_CAPABILITY
-                                and health.get('image_capability')==IMAGE_BROWSER_CAPABILITY,
-                            allow_new_models=self.models_capability==MODELS_CAPABILITY and self.image_results.enabled
+                            allow_images=self.image_results.enabled and (not self.image_reads.enabled or self.image_capability==IMAGE_BROWSER_CAPABILITY
+                                and health.get('image_capability')==IMAGE_BROWSER_CAPABILITY),
+                            allow_new_models=self.models_capability==MODELS_CAPABILITY
                                 and health.get('models_capability')==MODELS_CAPABILITY,
                             allow_video=self.video_capability==CAPABILITY and self.video_results.enabled
                                 and health.get('video_capability')==CAPABILITY,
@@ -341,6 +400,10 @@ class DailyNativeHost:
                         image_pending=self.image_reads.pending(c) if self.image_capability==IMAGE_BROWSER_CAPABILITY else None
                         reply={'work_pending':bool((row or image_pending) and health.get('connected') and health.get('poe_send_enabled')),
                                'headless_stop_requested':headless_stop(c,self.headless_gate.config,self.headless_gate.context)}
+                        from .daily_extension_maintenance import offer
+                        reply['maintenance']=offer(c,self.headless_gate,self.run_id,self.maintenance_worker)
+                        if reply['maintenance'] is not None and reply['maintenance']['state']!='CANCELLED':
+                            reply['work_pending']=False
                     elif action=='login_begin':reply={'check_id':self.headless_gate.begin(c)}
                     elif action=='login_report':reply=self.headless_gate.finish(c,obj['check_id'],obj['report'])
                     else:
@@ -378,9 +441,9 @@ class DailyNativeHost:
                     if self.headless_gate:
                         self.headless_gate.claim(c,self.store,allow_video=allow_video,allow_video_references=allow_references)
                 self.job=self.store.claim(seconds=1800,validator=validate_claim,
-                    allow_images=not self.image_reads.enabled or self.image_capability==IMAGE_BROWSER_CAPABILITY
-                        and health.get('image_capability')==IMAGE_BROWSER_CAPABILITY,
-                    allow_new_models=self.models_capability==MODELS_CAPABILITY and self.image_results.enabled
+                    allow_images=self.image_results.enabled and (not self.image_reads.enabled or self.image_capability==IMAGE_BROWSER_CAPABILITY
+                        and health.get('image_capability')==IMAGE_BROWSER_CAPABILITY),
+                    allow_new_models=self.models_capability==MODELS_CAPABILITY
                         and health.get('models_capability')==MODELS_CAPABILITY,
                     allow_video=allow_video,allow_video_references=allow_references) \
                     if health.get('connected') and health.get('poe_send_enabled') else None
@@ -391,7 +454,16 @@ class DailyNativeHost:
                         c.execute('UPDATE daily_executor SET task_id=?,tab_id=?,document_id=NULL,clean=0 WHERE id=1',
                                   (self.job['id'],tab))
                 reply={'job':self._request(self.job) if self.job else None}
+            elif action=='prebind_release':
+                require(self.prebind_capability==PREBIND_CAPABILITY, 'DAILY_PREBIND_CAPABILITY_UNSUPPORTED')
+                require(self.job is None or self.job['id']==obj['task_id'], 'DAILY_NATIVE_TASK_CHANGED')
+                self.execution.release_unbound(obj['task_id'],obj['tab_id'],obj['document_id'],obj['url'],obj['proof'])
+                self.job=None
+                reply={'released':True}
             elif action=='cleaned':
+                with closing(self.store.connect()) as c:
+                    require(c.execute('SELECT document_id FROM daily_executor WHERE id=1').fetchone()[0] is not None,
+                            'DAILY_PREBIND_RECOVERY_REQUIRED')
                 from .daily_answer_wait import read as read_wait, cleaned
                 with closing(self.store.connect()) as c:
                     record=read_wait(c,obj['task_id'])
@@ -448,8 +520,17 @@ class DailyNativeHost:
                         else:
                             mid=self.video_results.finish(*fields,obj['transfer_id'],obj['size'])
                             waiting.video_staged(self.store,task,lease,mid);reply={'complete':True}
-                    elif action=='wait_delivery':reply={'delivery_state':waiting.delivery(self.store,task,lease)}
+                    elif action=='wait_delivery':
+                        reply={'delivery_state':waiting.delivery(self.store,task,lease)}
+                        if self.close_capability:
+                            with closing(self.store.connect()) as c:
+                                reply['closing']=waiting.close_state(waiting.read(c,task))
+                    elif action=='wait_close':
+                        require(self.close_capability==waiting.CLOSE_CAPABILITY,'DAILY_WAIT_CLOSE_CAPABILITY_UNSUPPORTED')
+                        reply={'closing':waiting.close_event(self.store,task,lease,obj['role'],obj['stage'],obj['document'],
+                                                            obj['binding'],self.clock())}
                     else:
+                        require(self.close_capability==waiting.CLOSE_CAPABILITY,'DAILY_WAIT_CLOSE_CAPABILITY_UNSUPPORTED')
                         waiting.release(self.store,task,lease,self.clock())
                         self.job=None
                         if self.stream:self.stream.cancel();self.stream=None
@@ -527,12 +608,15 @@ class DailyNativeHost:
                         fail_read(self.store,task,obj['code']);state='NEEDS_REVIEW'
                     else:state=self.execution.fail(task,lease,obj['code'])
                     reply={'state':state}
-        if action in ('hello','stop'):
+                    if self.prebind_capability:
+                        with closing(self.store.connect()) as c:
+                            reply['prebind_recovery']=self.execution.unbound(c,task) is not None
+        if action=='stop' or action=='hello' and not maintenance_control:
             with self.store.transaction() as c:
                 c.execute("INSERT OR REPLACE INTO runtime_health VALUES('daily_browser_preference',?)",
                           (encoded({'enabled':action=='hello','at':self.clock()}),))
         self.seq=obj['seq']
-        self.report_health(force=action in ('hello','stop'))
+        self.report_health(force=action in ('hello','stop','maintenance_observe'))
         return {'v':15,'ok':True,'seq':self.seq,**reply}
 
     def close(self):

@@ -6,6 +6,7 @@ import secrets
 import sqlite3
 import time
 import uuid
+from dataclasses import replace
 
 from .config import valid_identifier
 from .domain import BridgeError, Scope
@@ -82,6 +83,7 @@ class DailyService:
                 target = {'id':None, 'scope':msg.scope.key(), 'chat_id':msg.scope.chat_id,
                           'root_id':msg.root_id, 'anchor_id':msg.message_id, 'thread_id':msg.thread_id}
                 explanation={'DAILY_POE_LOGIN_NOT_READY':'Poe 登录尚未确认，暂未接收这条问题或附件；原排队任务保留。请等待主机完成登录恢复后再发送。',
+                             'QUESTION_CONTROL_UNSUPPORTED':'正文含网页不支持的控制字符，本条未加入；已有问题和附件保留。请清除控制字符后重新发送。',
                              'DAILY_IMAGE_REPLY_REQUIRED':'无法确定要回传哪次图片结果。请在原话题发送“发送原图 ”，空格后粘贴已收到的完整原图链接；不会重新生成。',
                              'DAILY_IMAGE_REFERENCE_INVALID':'请在“发送原图 ”后仅粘贴一条已收到的完整原图链接，不附加其他文字或网址。',
                              'DAILY_IMAGE_REFERENCE_UNVERIFIED':'该链接未对应本话题中你已收到的图片结果。请从原结果消息复制完整原图链接。',
@@ -109,6 +111,9 @@ class DailyService:
         if msg.input_error:
             raise BridgeError(msg.input_error)
         require(msg.kind in ('text', 'post', 'file', 'image', 'audio', 'media'), 'MESSAGE_TYPE_UNSUPPORTED')
+        if msg.kind in ('text','post'):
+            from .daily_question import normalize_question
+            msg=replace(msg,text=normalize_question(msg.text))
         topic = self.store.route(c, msg)
         command = msg.text.strip() if msg.kind in ('text', 'post') else ''
         require(msg.kind != 'post' or not command.startswith('/'), 'DAILY_POST_COMMAND_UNSUPPORTED')
@@ -199,10 +204,11 @@ class DailyService:
 
     @staticmethod
     def _append_question(c, batch, text):
-        require(len(text) <= 20_000 and '\x00' not in text, 'QUESTION_TOO_LONG')
+        from .daily_question import normalize_question
+        text=normalize_question(text)
         require(not has_bot_route(text), 'POE_BOT_MENTION_UNSUPPORTED')
         question = (batch['question'] + '\n' + text).strip() if batch['question'] else text
-        require(len(question) <= 20_000, 'QUESTION_TOO_LONG')
+        question=normalize_question(question)
         c.execute('UPDATE daily_batches SET question=? WHERE id=?', (question, batch['id']))
         batch['question'] = question
 
@@ -282,7 +288,8 @@ class DailyService:
             return {'tag':'button', 'text':plain(label), 'type':'primary' if primary else 'default',
                     'value':{**value, 'action':action, **extra}}
         model, params = json.loads(topic['model']), json.loads(topic['parameters'])
-        batch = c.execute("SELECT * FROM daily_batches WHERE session_id=? AND state='OPEN'", (topic['id'],)).fetchone()
+        batch = c.execute("SELECT * FROM daily_batches WHERE session_id=? AND (state='OPEN' OR (?='START_CANCELLED' AND state='RETAINED'))",
+                          (topic['id'],topic['state'])).fetchone()
         files = (c.execute("SELECT * FROM daily_files WHERE batch_id=? AND state!='REMOVED' ORDER BY rowid",
                            (batch['id'],)).fetchall() if batch else [])
         from .daily_status import execution_notice
@@ -344,7 +351,17 @@ class DailyService:
             elements.append(info('本话题配置已冻结：\n' + '\n'.join(labels[k]+'：'+values[v] for k,v in params.items())
                                  if params else '本话题模型已冻结；没有已验证的可调参数。'))
             if topic['state'] == 'STARTING':
-                elements.append(info('正在建立原生话题，收到确认后才会执行问题。'))
+                start=c.execute("SELECT o.state FROM outbox o JOIN daily_outbox d ON d.id=o.id "
+                                "WHERE d.session_id=? AND d.purpose='start_topic'",(topic['id'],)).fetchone()
+                elements.append(info('启动通知尚未发出，收到确认后才会执行问题。' if start and start['state']=='PENDING' else
+                                     '正在等待启动通知的确认，问题尚未提交。通知可能已发出，不会自动重发。'))
+                elements.append({'tag':'action','actions':[button('停止建立话题，保留原稿','abandon_start')]})
+            elif topic['state']=='START_CANCELLED':
+                elements.append(info('已停止建立此话题。迟到的启动确认不会恢复本题。' +
+                    ('原问题和附件保留，不会执行，也不会转入新话题。可自行丢弃原稿，附件将按现有流程清理。' if batch else '保留的原稿已丢弃。')))
+                elements.append({'tag':'action','actions':[button('开始独立新话题','new')]})
+                if batch:
+                    elements.append({'tag':'action','actions':[button('丢弃保留的原稿','discard_retained',batch_id=batch['id'])]})
             elif topic['state'] == 'REVIEW':
                 elements.append(info('本话题已暂停，请查看下方处理状态；不会自动重发。'))
                 elements.append({'tag':'action','actions':[button('开始独立新话题','new')]})
@@ -357,7 +374,8 @@ class DailyService:
         if batch:
             if batch['question']:
                 question = batch['question']
-                elements.append(info('待发送问题：\n' + question[:1200] + ('\n（预览已截短，完整问题仍保留。）' if len(question)>1200 else '')))
+                elements.append(info(('已保留的原问题：\n' if batch['state']=='RETAINED' else '待发送问题：\n')
+                                     + question[:1200] + ('\n（预览已截短，完整问题仍保留。）' if len(question)>1200 else '')))
             rejections = json.loads(batch['intake_errors'])
             if rejections:
                 elements.append(info(f'本批次曾有{len(rejections)}份附件未加入，请核对保留的文件后再确认。'))
@@ -370,8 +388,9 @@ class DailyService:
                 elements.append(info(file['name'] + ' · ' + labels.get(file['state'], file['state'])
                                      + (' · ' + str(file['size']) + ' 字节' if file['size'] is not None else '')
                                      + (' · ' + file['error_code'] if file['error_code'] else '')))
-                elements.append({'tag':'action', 'actions':[button('移除这份文件', 'remove', file_id=file['id'], batch_id=batch['id'])]})
-            if files:
+                if batch['state']=='OPEN':
+                    elements.append({'tag':'action', 'actions':[button('移除这份文件', 'remove', file_id=file['id'], batch_id=batch['id'])]})
+            if files and batch['state']=='OPEN':
                 elements.append(info('本题最多5份，每份30MB（30,000,000字节）。下载完成不代表Poe已接受。'))
                 actions = [button('清空本题文件', 'clear', batch_id=batch['id'])]
                 if topic['state'] == 'ACTIVE' and batch['question'] and all(f['state']=='READY' for f in files):
@@ -393,6 +412,12 @@ class DailyService:
                     'FAILED':'上一题执行失败，未自动重试。','CANCELLED':'上一条排队问题已取消。',
                     'NEEDS_REVIEW':'上一题结果待核对。','CLOSED_UNCONFIRMED':'上一题已按未确认结果关闭，未重试。'}
             message=status.get(latest['state'],'上一题状态：'+latest['state'])
+            if latest['state']=='SUCCEEDED':
+                from .daily_delivery import text_receipt_state
+                delivery=text_receipt_state(c,latest['id'])
+                if delivery=='PENDING':message='回答已生成，正在回传；本话题的后续问题等待全部回复送达。'
+                elif delivery=='UNCONFIRMED':message='回答回传尚未确认，本话题的后续问题暂停；不会自动重发。'
+                elif delivery=='SENT':message='上一题的全部回复已送达。'
             if latest['state']=='RUNNING':
                 from .daily_answer_wait import read
                 waiting=read(c,latest['id'])
@@ -488,6 +513,21 @@ class DailyService:
         if name in ('start','submit'):self.admit(c,topic)
         if name=='status':
             return
+        if name=='abandon_start':
+            self.store.abandon_start(c,topic)
+            return
+        if name=='discard_retained':
+            require(topic['state']=='START_CANCELLED','DAILY_START_ALREADY_COMPLETED')
+            batch=c.execute("SELECT * FROM daily_batches WHERE id=? AND session_id=? AND scope=? AND state='RETAINED'",
+                            (value.get('batch_id'),topic['id'],topic['scope'])).fetchone()
+            require(batch is not None and batch['task_id'] is None,'BATCH_ALREADY_FROZEN')
+            require(not c.execute("SELECT 1 FROM daily_files WHERE batch_id=? AND state='DOWNLOADING'",(batch['id'],)).fetchone(),
+                    'FILE_DOWNLOAD_IN_PROGRESS')
+            c.execute("UPDATE daily_batches SET state='CANCELLED' WHERE id=?",(batch['id'],))
+            c.execute('UPDATE daily_sessions SET revision=revision+1 WHERE id=?',(topic['id'],))
+            c.execute('INSERT INTO review_audit(object_type,object_id,previous_state,decision,created) VALUES(?,?,?,?,?)',
+                      ('topic_start',topic['id'],'RETAINED','discard-retained-draft',time.time()))
+            return
         if name=='image_delivery':
             from .daily_model_support import IMAGE_MODEL, require_ready
             model=json.loads(topic['model'])
@@ -572,7 +612,7 @@ class DailyService:
                 c.execute('UPDATE daily_sessions SET revision=revision+1 WHERE id=?', (topic['id'],))
         elif name == 'new':
             from .domain import Incoming
-            require(topic['state'] in ('ACTIVE','REVIEW'), 'TOPIC_NOT_STARTED')
+            require(topic['state'] in ('ACTIVE','REVIEW','START_CANCELLED'), 'TOPIC_NOT_STARTED')
             scope = Scope(topic['app_id'], topic['tenant_key'], topic['user_id'], topic['chat_id'])
             require(c.execute('SELECT 1 FROM daily_pending_drafts WHERE scope=?', (topic['scope'],)).fetchone() is None,
                     'FINISH_OR_CANCEL_DRAFT_FIRST')

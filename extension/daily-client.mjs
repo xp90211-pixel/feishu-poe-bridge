@@ -6,6 +6,7 @@ import {checkLogin} from './daily-login-check.mjs';
 import {shutdownHeadlessWindows,ensureHeadlessBootstrap} from './daily-headless-windows.mjs';
 import {ResultCheck,IMAGE_READER_CAPABILITY} from './daily-result-check.mjs';
 import {receiveOriginalImage} from './daily-image-client.mjs';
+import {closeWaitPages,RESULT_CLOSE_CAPABILITY} from './daily-wait-close.mjs';
 const ORIGIN={origins:['https://poe.com/*']};
 const CODE=/^[A-Z][A-Z0-9_]{0,95}$/;
 const fail=code=>Object.assign(new Error(code),{code});
@@ -23,7 +24,7 @@ const PENDING_REASONS={
 export class DailyNativeClient {
   constructor({chromeAPI,connect,otherBusy=()=>false,clock=()=>Date.now(),
     pause=ms=>new Promise(resolve=>setTimeout(resolve,ms)),page=null,headless=false,loginCheck=checkLogin,
-    resultCheck=options=>new ResultCheck(options)}) {
+    resultCheck=options=>new ResultCheck(options),maintenance=null}) {
     this.chrome=chromeAPI;this.connect=connect;this.otherBusy=otherBusy;this.clock=clock;this.pause=pause;
     this.page=page;this.port=null;this.pending=null;this.session=null;this.seq=0;
     this.running=false;this.stopping=false;this.job=null;this.tab=null;this.documentId=null;
@@ -32,6 +33,9 @@ export class DailyNativeClient {
     this.headless=headless;this.loginCheck=loginCheck;this.loginPaused=false;
     this.resultCheck=resultCheck;this.recheckAvailable=false;
     this.imageAvailable=false;this.imageActive=false;
+    this.prebindAvailable=false;
+    this.closeAvailable=false;
+    this.maintenance=maintenance;this.runId=null;
   }
   get busy(){return Boolean(this.port||this.running||this.job);}
   status(){return {ok:this.running,state:this.running?'RUNNING':'STOPPED',code:this.code,
@@ -77,14 +81,30 @@ export class DailyNativeClient {
     const hello=await this.request('hello',{video_capability:'omni-mp4-v1',reference_capability:'omni-reference-v1',
       recovery_capability:'omni-result-recovery-v1',link_capability:'omni-link-v1',wait_capability:'daily-result-wait-v1',
       models_capability:'daily-models-20260923-v1',
+      prebind_capability:'daily-prebind-cleanup-v1',
+      close_capability:RESULT_CLOSE_CAPABILITY,
       image_capability:IMAGE_READER_CAPABILITY,
-      ...(this.headless?{headless_capability:'dedicated-headless-v1'}:{})});
+      ...(this.headless?{headless_capability:'dedicated-headless-v1'}:{}),
+      ...(this.headless&&this.maintenance?{maintenance:await this.maintenance.hello()}:{})});
     if (typeof hello.session!=='string'||!/^[0-9a-f]{32}$/.test(hello.session)) throw fail('DAILY_NATIVE_RESPONSE_INVALID');
     this.session=hello.session;
+    this.runId=hello.run_id;
     this.recheckAvailable=hello.result_wait_available===true;
     this.imageAvailable=hello.image_browser_available===true;
+    this.prebindAvailable=hello.prebind_recovery_available===true;
+    this.closeAvailable=hello.result_close_available===true;
     if(!this.recheckAvailable)throw fail('DAILY_WAIT_UPGRADE_REQUIRED');
     if(this.headless!==(hello.headless_required===true))throw fail('DAILY_BROWSER_MODE_CHANGED');
+    if(hello.maintenance||this.maintenance){
+      if(!this.maintenance||hello.maintenance&&hello.maintenance.state!=='CANCELLED'
+        &&(hello.dirty||hello.image_read||hello.link_recovery))
+        throw fail('DAILY_MAINTENANCE_INSTANCE_CHANGED');
+      this.running=true;
+      if(hello.headless_stop_requested===true&&!hello.dirty&&!hello.image_read&&!hello.link_recovery){
+        await this.quiesceHeadless();return;
+      }
+      if(await this.maintenance.handle(this,hello.maintenance,{opening:true}))return;
+    }
     if(hello.image_read){
       this.running=true;
       // Interrupted original-file reads retain their exact page. Close only
@@ -111,6 +131,10 @@ export class DailyNativeClient {
     }
     if (hello.dirty?.recovery) {
       await this.recoverVideo(hello.dirty);
+      hello.dirty=null;
+    }
+    if (hello.dirty?.prebind_recovery===true) {
+      await this.recoverPrebind(hello.dirty);
       hello.dirty=null;
     }
     if (hello.dirty) {
@@ -307,6 +331,62 @@ export class DailyNativeClient {
       ||proof[0].result?.code!=='DAILY_IDLE_HOME_VERIFIED')throw fail('DAILY_IDLE_HOME_UNVERIFIED');
     return proof[0].documentId;
   }
+  async recoverPrebind(dirty) {
+    if(!this.prebindAvailable || dirty.prebind_recovery!==true || dirty.document_id!=null
+      ||!['FAILED','QUEUED'].includes(dirty.task_state) || dirty.job?.task_id!==dirty.task_id)
+      throw fail('DAILY_PREBIND_RECOVERY_REQUIRED');
+    const wasRunning=this.running;
+    this.tab=dirty.tab_id;this.job=dirty.job;this.documentId=null;this.running=true;
+    const bounded=async work=>{
+      let timer;
+      try{return await Promise.race([work,new Promise((_,reject)=>{
+        timer=setTimeout(()=>reject(fail('DAILY_PREBIND_PAGE_TIMEOUT')),10000);
+      })]);}finally{clearTimeout(timer);}
+    };
+    const verifyTab=async()=>{
+      const tab=await this.chrome.tabs.get(this.tab);
+      await assertDailyWindow(this.chrome,tab);
+      if(tab.url!==dirty.job.target_url && tab.url!=='https://poe.com/' || tab.status!=='complete'
+        ||tab.incognito||tab.pendingUrl||tab.frozen||tab.discarded)throw fail('DAILY_PREBIND_PAGE_UNVERIFIED');
+      return tab;
+    };
+    try {
+      let tab=await verifyTab();
+      const url=tab.url;
+      if(url==='https://poe.com/') {
+        this.documentId=await bounded(this.inspectIdleHome(tab));
+        await bounded(this.inspectIdleHome(await verifyTab(),this.documentId));
+      } else {
+        if(!this.page) {
+          const observed=await bounded(this.chrome.scripting.executeScript({target:{tabId:this.tab,frameIds:[0]},world:'ISOLATED',
+            func:()=>({url:location.href,legacy:!globalThis.__feishuPoeDailyPageV3
+              &&Boolean(globalThis.__feishuPoeDailyPageV2??globalThis.__feishuPoeDailyPageV1)})}));
+          if(observed.length!==1||observed[0].frameId!==0||observed[0].result?.url!==url
+            ||observed[0].result?.legacy!==false||!/^[a-zA-Z0-9-]{1,80}$/.test(observed[0].documentId??''))
+            throw fail('DAILY_PREBIND_PAGE_UNVERIFIED');
+          this.documentId=observed[0].documentId;
+          const installed=await bounded(this.chrome.scripting.executeScript({target:{tabId:this.tab,documentIds:[this.documentId]},
+            world:'ISOLATED',files:['daily-page-bundle.js']}));
+          if(installed.length!==1||installed[0].frameId!==0||installed[0].documentId!==this.documentId)
+            throw fail('DAILY_DOCUMENT_CHANGED');
+        }
+        for(let sample=0;sample<2;sample++) {
+          tab=await verifyTab();
+          if(tab.url!==url)throw fail('DAILY_PREBIND_PAGE_UNVERIFIED');
+          const proof=await this.invoke('prebind_empty',{job:dirty.job});
+          if(proof.code!=='DAILY_PREBIND_EMPTY_VERIFIED'||proof.empty!==true||proof.read_only!==true)
+            throw fail('DAILY_PREBIND_PAGE_UNVERIFIED');
+        }
+      }
+      if((await verifyTab()).url!==url)throw fail('DAILY_PREBIND_PAGE_UNVERIFIED');
+      const released=await this.request('prebind_release',{task_id:dirty.task_id,tab_id:this.tab,
+        document_id:this.documentId,url,proof:{code:'DAILY_PREBIND_EMPTY_VERIFIED',empty:true,read_only:true}});
+      if(released.released!==true)throw fail('DAILY_NATIVE_RESPONSE_INVALID');
+      this.job=null;this.documentId=null;
+    } finally {
+      this.running=wasRunning;
+    }
+  }
   async invoke(action,args={}) {
     // Cancellation only may still release this exact document's reader after
     // Native disconnects. It cannot start a fetch or issue another submission.
@@ -414,44 +494,46 @@ export class DailyNativeClient {
       await this.pause(Math.min(3000,until-this.clock()));
     }
   }
+  async verifyWaitOriginal(binding){
+    const tab=await this.chrome.tabs.get(this.tab);
+    await assertDailyWindow(this.chrome,tab);
+    if(tab.url!==binding.url||tab.pendingUrl)throw fail('DAILY_WAIT_ORIGINAL_UNVERIFIED');
+    if((await this.invoke('verify_result_close',{binding})).close_safe!==true)throw fail('DAILY_WAIT_ORIGINAL_UNVERIFIED');
+    return {tab_id:this.tab,window_id:tab.windowId,document_id:this.documentId};
+  }
   async finishFromReader(checker,binding,result,{recorded=false}={}) {
     const task_id=this.job.task_id;
-    if((await this.invoke('verify_result_close',{binding})).close_safe!==true)throw fail('DAILY_WAIT_ORIGINAL_UNVERIFIED');
-    if(recorded){
-      if(!isImage(this.job))throw fail('DAILY_WAIT_RESULT_UNVERIFIED');
-    }else if(isVideo(this.job)&&result.available===false){
+    if(!this.closeAvailable)throw fail('DAILY_WAIT_CLOSE_UPGRADE_REQUIRED');
+    if(!recorded)await this.verifyWaitOriginal(binding);
+    if(!recorded&&isVideo(this.job)&&result.available===false){
       await this.receiveReaderVideo(checker,binding,result.video);
-    }else{
+    }else if(!recorded){
       const proof=isVideo(this.job)?{binding,url:result.url,checked_at_ms:result.checked_at_ms,video:result.video}
         :isImage(this.job)?{binding,images:result.images}:{binding,answer:result.answer};
       if((await this.request('wait_complete',{task_id,reader:checker.reader,proof})).complete!==true)
         throw fail('DAILY_NATIVE_RESPONSE_INVALID');
     }
     // Delivery has its own durable outbox. Waiting never invokes Poe again.
+    let status;
     while(this.running&&!this.stopping){
+      status=await this.request('wait_delivery',{task_id});
+      if(status.delivery_state==='SENT')break;
+      if(status.delivery_state!=='PENDING')throw fail('DAILY_WAIT_DELIVERY_UNCONFIRMED');
       if(isImage(this.job)&&this.imageAvailable){
         const {image_read}=await this.request('image_poll',{task_id,reader:checker.reader});
         if(image_read)await receiveOriginalImage(this,image_read,checker);
       }
-      const status=await this.request('wait_delivery',{task_id});
-      if(status.delivery_state==='SENT')break;
-      if(status.delivery_state!=='PENDING')throw fail('DAILY_WAIT_DELIVERY_UNCONFIRMED');
       await this.heartbeatPause(3000);
     }
     if(!this.running||this.stopping)throw fail('DAILY_CLIENT_STOPPING');
     if(this.headless)await ensureHeadlessBootstrap(this.chrome);
-    await checker.close();
-    if((await this.invoke('verify_result_close',{binding})).close_safe!==true)throw fail('DAILY_WAIT_ORIGINAL_UNVERIFIED');
-    const original=await this.chrome.tabs.get(this.tab);
-    await assertDailyWindow(this.chrome,original);
-    await this.chrome.tabs.remove(this.tab);
-    const tabs=await this.chrome.tabs.query({}),windows=await this.chrome.windows.getAll({populate:false});
-    if(tabs.some(tab=>tab.id===this.tab)||windows.some(window=>window.id===original.windowId))throw fail('DAILY_WAIT_CLOSE_UNVERIFIED');
+    await closeWaitPages(this,checker,binding,status.closing);
     const released=await this.request('wait_release',{task_id});
     if(released.released!==true||released.page_cleanup_verified!==false)throw fail('DAILY_NATIVE_RESPONSE_INVALID');
     await this.chrome.storage.local.remove('dailyTabId');
     await this.chrome.storage.session.remove('dailyOwnedTab');
     await this.chrome.storage.session.remove('dailyOwnedWindow');
+    await this.chrome.storage.session.remove('dailyResultReader');
     this.completed++;this.code='DAILY_READY';this.job=null;this.documentId=null;this.tab=null;
   }
   async receiveReaderVideo(checker,binding,video){
@@ -565,28 +647,23 @@ export class DailyNativeClient {
   }
   async resumeWaiting(dirty){
     const wait=dirty.result_wait, original=wait.original;
-    const delivering=wait.state==='DELIVERING'&&isImage(wait.job)&&dirty.task_state==='SUCCEEDED';
+    const delivering=wait.state==='DELIVERING'&&dirty.task_state==='SUCCEEDED';
     if((dirty.task_state!=='RUNNING'&&!delivering)||dirty.task_id!==wait.job.task_id||!wait.binding
       ||original.document_id!==dirty.document_id||original.tab_id!==dirty.tab_id)throw fail('DAILY_WAIT_BINDING_CHANGED');
-    const tab=await this.chrome.tabs.get(dirty.tab_id);
-    await assertDailyWindow(this.chrome,tab);
-    if(tab.url!==wait.binding.url||tab.pendingUrl)throw fail('DAILY_WAIT_ORIGINAL_UNVERIFIED');
-    const proof=await this.chrome.scripting.executeScript({target:{tabId:tab.id,documentIds:[dirty.document_id]},world:'ISOLATED',
-      func:()=>globalThis.__feishuPoeDailyPageV3?.ownership()??null});
-    if(proof.length!==1||proof[0].frameId!==0||proof[0].documentId!==dirty.document_id||proof[0].result?.task_id!==dirty.task_id)
-      throw fail('DAILY_WAIT_ORIGINAL_UNVERIFIED');
-    this.job=wait.job;this.tab=tab.id;this.documentId=dirty.document_id;this.running=true;this.windowExecution=true;
+    this.job=wait.job;this.tab=dirty.tab_id;this.documentId=dirty.document_id;this.running=true;this.windowExecution=true;
     try{
       if(delivering){
         const checker=this.resultCheck({chromeAPI:this.chrome,job:this.job,binding:wait.binding,originalTab:this.tab,
           reader:wait.reader,clock:this.clock,pause:this.pause,ping:()=>this.request('ping'),live:()=>this.running&&!this.stopping});
-        const result=await checker.inspect(),sameBinding=['url','question_id','answer_id'].every(k=>result.binding?.[k]===wait.binding[k]);
-        if(!result.complete||result.read_only!==true||!sameBinding||result.result_type!=='images'
-          ||result.images?.length!==wait.proof?.images?.length
-          ||!result.images.every((image,i)=>['source_url','width','height'].every(k=>image[k]===wait.proof.images[i][k])))
-          throw fail('DAILY_IMAGE_SOURCE_CHANGED');
-        await this.finishFromReader(checker,wait.binding,result,{recorded:true});return;
+        await this.finishFromReader(checker,wait.binding,null,{recorded:true});return;
       }
+      const tab=await this.chrome.tabs.get(dirty.tab_id);
+      await assertDailyWindow(this.chrome,tab);
+      if(tab.url!==wait.binding.url||tab.pendingUrl)throw fail('DAILY_WAIT_ORIGINAL_UNVERIFIED');
+      const proof=await this.chrome.scripting.executeScript({target:{tabId:tab.id,documentIds:[dirty.document_id]},world:'ISOLATED',
+        func:()=>globalThis.__feishuPoeDailyPageV3?.ownership()??null});
+      if(proof.length!==1||proof[0].frameId!==0||proof[0].documentId!==dirty.document_id||proof[0].result?.task_id!==dirty.task_id)
+        throw fail('DAILY_WAIT_ORIGINAL_UNVERIFIED');
       const answer=await this.waitForAnswer(wait);
       if(answer)await this.deliverObserved(answer,original.submission_id);
     }finally{this.windowExecution=false;}
@@ -617,6 +694,10 @@ export class DailyNativeClient {
     if(this.headless){
       const pending=await this.request('peek');
       if(pending.headless_stop_requested===true){await this.quiesceHeadless();return;}
+      if(pending.maintenance||this.maintenance){
+        if(!this.maintenance)throw fail('DAILY_MAINTENANCE_CAPABILITY_REQUIRED');
+        if(await this.maintenance.handle(this,pending.maintenance))return;
+      }
       if(typeof pending.work_pending!=='boolean')throw fail('DAILY_NATIVE_RESPONSE_INVALID');
       if(!pending.work_pending)return;
       await this.checkHeadlessLogin();
@@ -716,6 +797,10 @@ export class DailyNativeClient {
       if (this.port && !['DAILY_CLIENT_STOPPING','DAILY_NATIVE_TIMEOUT','DAILY_NATIVE_DISCONNECTED','DAILY_PAGE_OPERATION_TIMEOUT'].includes(failureCode)) {
         try {
           const result=await this.request('fail',{task_id:job.task_id,code:this.code});
+          if(!pageBound && !submissionPossible && result.state==='FAILED' && result.prebind_recovery===true) {
+            await this.recoverPrebind({task_id:job.task_id,tab_id:this.tab,document_id:null,
+              task_state:'FAILED',job,prebind_recovery:true});
+          }
           const safeGeneratedCleanup=(generationRecorded||this.generationRecorded)&&downloadAborted
             &&['NEEDS_REVIEW','SUCCEEDED'].includes(result.state);
           if (pageBound&&(result.state==='FAILED'&&!submissionPossible||safeGeneratedCleanup)) {

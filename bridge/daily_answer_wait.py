@@ -14,8 +14,10 @@ from .daily_execution import CHAT, MESSAGE, DOCUMENT, matches, answer_parts
 from .daily_store import encoded, require
 from .daily_video_links import link_text, validate_link
 from .daily_video_results import is_video
+from .daily_delivery import receipt_state
 
 CAPABILITY = 'daily-result-wait-v1'
+CLOSE_CAPABILITY = 'daily-result-close-v1'
 PREFIX = 'daily_answer_wait:'
 ACTIVE = {'GENERATING', 'VERIFYING', 'NETWORK', 'PAUSED_CONNECTION', 'PAUSED_SERVICE'}
 ORIGINAL = ('snapshot', 'scope', 'session_id', 'batch_id', 'document_id', 'tab_id', 'submission_id')
@@ -32,7 +34,7 @@ def save(c, task, value):
 
 def original(c, task, lease=None):
     row = c.execute('SELECT t.*,j.session_id,j.batch_id,j.phase,j.document_id,j.tab_id,j.submission_id,'
-                    'j.question_id FROM tasks t JOIN daily_jobs j ON j.task_id=t.id WHERE t.id=?', (task,)).fetchone()
+                    'j.question_id,j.answer_id FROM tasks t JOIN daily_jobs j ON j.task_id=t.id WHERE t.id=?', (task,)).fetchone()
     executor = c.execute('SELECT * FROM daily_executor WHERE id=1').fetchone()
     require(row and executor and executor['task_id'] == task and not executor['clean']
             and executor['document_id'] == row['document_id'] and executor['tab_id'] == row['tab_id']
@@ -125,15 +127,13 @@ def resumable(c, task):
         return False
     job, value = checked(c, task)
     if job['state'] == 'SUCCEEDED' and job['phase'] == 'DONE' and value['state'] == 'DELIVERING':
-        # Image output reads can reconnect after generation is committed. Only
-        # their durable deliveries resume; wait_complete must never run again.
-        from .daily_model_support import is_image
-        rows = [c.execute('SELECT state FROM outbox WHERE id=?', (mid,)).fetchone()
-                for mid in value['outbox_ids']]
-        return (is_image(json.loads(job['snapshot'])) and value['reader_phase'] == 'BOUND'
+        # Generation is already durable for every output type. Only its
+        # original outbox and close journal may resume, never wait_complete.
+        return (value['reader_phase'] == 'BOUND'
                 and value['reader'] is not None and value['binding'] is not None
-                and job['question_id'] == value['binding']['question_id'] and bool(rows)
-                and all(row and row['state'] in ('WAITING_FILE','PENDING','SENDING','SENT') for row in rows))
+                and job['question_id'] == value['binding']['question_id']
+                and job['answer_id'] == value['binding']['answer_id']
+                and receipt_state(c, value['outbox_ids']) != 'UNCONFIRMED')
     return (job['state'] == 'RUNNING' and job['phase'] == 'SUBMITTED' and value['state'] in ACTIVE
             and value['binding'] is not None and job['question_id'] == value['binding']['question_id']
             and value['reader_phase'] in ('NONE', 'LOADING', 'BOUND', 'REFRESHING'))
@@ -293,19 +293,58 @@ def delivery(store, task, lease):
     with store.transaction() as c:
         job, value = checked(c, task, lease)
         require(job['state'] == 'SUCCEEDED' and value['state'] == 'DELIVERING', 'DAILY_WAIT_RESULT_UNVERIFIED')
-        rows = [c.execute('SELECT o.state,d.platform_message_id FROM outbox o JOIN daily_outbox d ON d.id=o.id WHERE o.id=?',
-                          (mid,)).fetchone() for mid in value['outbox_ids']]
-        if all(row and row['state'] == 'SENT' and row['platform_message_id'] for row in rows):
-            return 'SENT'
-        require(all(row and row['state'] in ('WAITING_FILE','PENDING','SENDING','SENT') for row in rows), 'DAILY_WAIT_DELIVERY_UNCONFIRMED')
-        return 'PENDING'
+        state = receipt_state(c, value['outbox_ids'])
+        require(state != 'UNCONFIRMED', 'DAILY_WAIT_DELIVERY_UNCONFIRMED')
+        return state
+
+
+def close_state(value):
+    return value.get('closing') or {'version':1, 'reader':{'phase':'NONE','document':value['reader']},
+                                  'original':{'phase':'NONE','document':None}}
+
+
+def close_event(store, task, lease, role, stage, document, binding, now):
+    require(role in ('reader','original') and stage in ('PREPARED','REQUESTED','CLOSED')
+            and type(document) is dict and set(document)=={'tab_id','window_id','document_id'}
+            and all(type(document[k]) is int and 0 < document[k] < 2147483648 for k in ('tab_id','window_id'))
+            and matches(DOCUMENT, document['document_id']), 'DAILY_WAIT_CLOSE_INVALID')
+    with store.transaction() as c:
+        job,value = checked(c,task,lease)
+        require(job['state']=='SUCCEEDED' and job['phase']=='DONE' and value['state']=='DELIVERING'
+                and value['reader_phase']=='BOUND' and binding==value['binding']
+                and job['question_id']==binding['question_id'] and job['answer_id']==binding['answer_id'],
+                'DAILY_WAIT_CLOSE_BINDING_CHANGED')
+        require(receipt_state(c,value['outbox_ids'])=='SENT','DAILY_WAIT_DELIVERY_UNCONFIRMED')
+        closing=close_state(value)
+        require(closing['version']==1,'DAILY_WAIT_CLOSE_INVALID')
+        if role=='reader':
+            require(document==value['reader'],'DAILY_WAIT_CLOSE_BINDING_CHANGED')
+        else:
+            require(document['tab_id']==job['tab_id'] and document['document_id']==job['document_id']
+                    and document['window_id']!=value['reader']['window_id']
+                    and closing['reader']['phase']=='CLOSED','DAILY_WAIT_CLOSE_BINDING_CHANGED')
+        before=closing[role]
+        require(before['document'] in (None,document),'DAILY_WAIT_CLOSE_BINDING_CHANGED')
+        require(before['phase'] in {'PREPARED':('NONE','PREPARED'),
+                                   'REQUESTED':('PREPARED','REQUESTED'),
+                                   'CLOSED':('REQUESTED','CLOSED')}[stage], 'DAILY_WAIT_CLOSE_NOT_REQUESTED')
+        closing[role]={'phase':stage,'document':document,
+                       'request_count':before.get('request_count',0)+(stage=='REQUESTED'),'recorded_at':now}
+        value.update(closing=closing,heartbeat=now)
+        save(c,task,value)
+        return closing
 
 
 def release(store, task, lease, now):
-    require(delivery(store, task, lease) == 'SENT', 'DAILY_WAIT_DELIVERY_UNCONFIRMED')
     with store.transaction() as c:
         job, value = checked(c, task, lease)
-        require(value['state'] == 'DELIVERING', 'DAILY_WAIT_RESULT_UNVERIFIED')
+        require(value['state'] == 'DELIVERING' and job['state']=='SUCCEEDED' and job['phase']=='DONE', 'DAILY_WAIT_RESULT_UNVERIFIED')
+        require(receipt_state(c,value['outbox_ids'])=='SENT','DAILY_WAIT_DELIVERY_UNCONFIRMED')
+        closing=close_state(value)
+        require(closing['version']==1 and all(closing[role]['phase']=='CLOSED' for role in ('reader','original'))
+                and closing['reader']['document']==value['reader']
+                and closing['original']['document']['tab_id']==job['tab_id']
+                and closing['original']['document']['document_id']==job['document_id'], 'DAILY_WAIT_CLOSE_UNCONFIRMED')
         value.update(state='DONE', reader_phase='CLOSED', original_closed=True, resource_released=True,
                      page_cleanup_verified=False, finished=now)
         save(c, task, value)

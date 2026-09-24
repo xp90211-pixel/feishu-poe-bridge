@@ -21,7 +21,7 @@ from .daily_service import DailyService
 from .daily_review import review_status, close_task_without_retry, confirm_delivery
 
 
-def run_daily(root,secret):
+def run_daily(root,secret,*,worker_id=None):
     config=load_daily_config(root,secret=secret)
     require(isinstance(secret,str) and secret.strip(),'FEISHU_APP_SECRET_MISSING')
     store=DailyStore(Path(root)/'.local/state.sqlite3')
@@ -30,6 +30,7 @@ def run_daily(root,secret):
             .log_level(sdk.LogLevel.ERROR).build())
     runtime=DailyGatewayRuntime(store,DailyCatalog.load(root),config,ThreadTransport(client),
                                resource_source=FeishuResourceSource(client,generic=True))
+    runtime.launcher_worker_id=worker_id
     def factory(lark,handler):
         return lark.ws.Client(config.app_id,secret,event_handler=handler,log_level=lark.LogLevel.ERROR)
     session=AttachmentSdkSession(runtime,client_factory=factory,startup_timeout=30,shutdown_timeout=5)

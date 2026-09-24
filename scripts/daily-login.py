@@ -24,6 +24,7 @@ def record(code, mode):
 def main():
     modes = {():'legacy', ('--scheduled',):'scheduled', ('--manual',):'manual', ('--worker',):'worker'}
     mode = modes.get(tuple(sys.argv[1:]), 'invalid')
+    if len(sys.argv) == 3 and sys.argv[1] == '--worker': mode = 'worker'
     try:
         record('DAILY_LOGIN_ENTRY_STARTED', mode)
         from bridge.daily_startup import login_main

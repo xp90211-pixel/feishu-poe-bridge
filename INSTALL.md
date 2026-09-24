@@ -60,16 +60,22 @@ if (-not (Test-Path -LiteralPath '.\.local\models.json')) {
 
 ## 4. 首次启动
 
+后台运行依赖当前用户的 Windows 计划任务。完成前述应用、扩展和秘密配置后，先注册一次；`Profile` 填实际 Chrome Profile 目录名（例如 `Default` 或 `Profile 1`），不是显示昵称。已有专用无头实例沿用原登记，不能用这条常规安装命令覆盖它。
+
 ```powershell
+.\scripts\start-daily.ps1 -Mode InstallAutostart -Profile 'Default'
+.\scripts\start-daily.ps1 -Mode AutostartStatus
 .\scripts\start-daily.ps1 -Mode Background
 .\scripts\start-daily.ps1 -Mode Status
 ```
 
-在 Poe 页面打开扩展，点击一次“启用日常服务”。状态应显示网关和飞书已连接、扩展已连接；每题还会核对实际登录及页面。`START_PENDING` 代表仍在初始化，先查看状态，不连续启动。现场冷启动曾需要约三分钟。
+任务使用当前用户、最低权限和单实例，包含登录触发及每分钟存活检查，不保存 Windows 密码；由它持有后台进程的生命周期。每分钟检查不会取消明确的 Stop/Disable，也不会无限重启。安装登记及实际父进程链已核对，真正 Windows 登录触发仍待验收。
+
+在 Poe 页面打开扩展，点击一次“启用日常服务”。状态应显示网关和飞书已连接、扩展已连接；每题还会核对实际登录及页面。`START_PENDING` 代表仍在初始化，先查看状态，不连续启动。现场冷启动曾需要约三至四分钟。`DAILY_STARTUP_OBSERVATION_UNAVAILABLE` 表示状态文件暂时无法读取，不代表启动没有发生；也应先用 Status 核对，不能直接再次启动。
 
 用飞书机器人主聊天建立一条新话题，发送最小问题，核对答案确实回到原话题。真实付费、登录或验证提示应由账号拥有者按实际情况处理。收到暂停/未知提交时不要重复发送。
 
-## 5. 日常启停与可选登录启动
+## 5. 日常启停与后台任务管理
 
 ```powershell
 .\scripts\start-daily.ps1 -Mode Status
@@ -81,21 +87,52 @@ if (-not (Test-Path -LiteralPath '.\.local\models.json')) {
 
 常规模式的执行页在独立最小化窗口中，不应混入工作标签或删除正在使用的 Poe 话题。删除 Poe 原对话后，对应飞书旧话题不会自动绑定替代对话。
 
-确认一次普通问答后，可选择安装当前用户 Windows 登录任务。`Profile` 应填写实际 Chrome Profile 目录名（例如 `Default` 或 `Profile 1`），不是显示昵称：
+首次启动前已完成后台任务注册，日常无需重复安装。查看或停用：
 
 ```powershell
-.\scripts\start-daily.ps1 -Mode InstallAutostart -Profile 'Default'
 .\scripts\start-daily.ps1 -Mode AutostartStatus
-# 停用登录任务
+# 停用后台任务；这会保留暂停状态
 .\scripts\start-daily.ps1 -Mode DisableAutostart
 ```
 
-该任务要求当前用户登录，不需要保存 Windows 密码。真实登录触发仍属于本候选的待验收项，不能把“任务已安装”视为重启验收通过。
+任务要求当前 Windows 用户已登录。整台 owner 电脑或服务离线时，机器人不能实时发送离线通知。普通 Stop 使用 Background 显式恢复；DisableAutostart 会阻止 Background，需管理员按原模式核对并重新启用登记。不要通过收到普通消息解除停止。
 
 ## 专用无头模式与升级边界
 
 无头 1.0.26 已在一个完成首次配置的专用 Profile 中实测。公开快照不带该机器的 key、扩展 ID、Native 注册、登录资料、探测证明或数据库。历史 `bridge.daily_headless_setup stage/revise/activate` 是已有实例的受控迁移工具，依赖旧安装和真实检查记录；**不适用于全新解压目录**。本版没有通用无头首次安装向导。
 
-rc.2 的发行号与 Chrome 组件版本分开：常规仍为1.0.24、专用仍为1.0.26，不能仅凭版本号判断后台新代码已经生效。已有实例升级前先空闲停止、备份原库和配置，保留未知提交与原媒体。仅替换经核对的组件，保留本地扩展身份、路径和所属 Profile；涉及后台静态模块时重新加载对应扩展，再检查真实 Native 连接。图片链路要求实际 `daily-image-browser-v3` 能力；磁盘复制不代替连接确认。
+rc.3 的发行号与 Chrome 组件版本分开：常规仍为1.0.24、专用仍为1.0.26，不能仅凭版本号判断后台新代码已经生效。已有实例升级前，在网关在线且执行器空闲时，通过既有 `bridge.daily_headless_setup quiesce` 请求正常退出，确认专用进程为0及正常退出后，再 Stop、备份原库和配置，保留未知提交与原媒体。仅替换经核对的组件，保留本地扩展身份、路径和所属 Profile；本版同时包含后台、客户端及静态依赖变更，不能只复制某个页面文件。图片链路要求实际 `daily-image-browser-v3`，准备失败恢复和结果关闭还分别要求 `daily-prebind-cleanup-v1`、`daily-result-close-v1`。磁盘复制不代替真实连接确认。
+
+### 已有专用实例首次加载维护能力
+
+旧 worker 尚无新维护能力时不能自行调用新协议。使用该实例原有的设置快捷方式打开同一个专用配置，准确重载它自己的扩展，等待约10秒后正常关闭整个专用窗口。不要改用个人 Chrome 中的另一份扩展或新 Profile。核对进程为0、正常退出后，在原项目根目录登记一次恢复请求：
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -m bridge.daily_headless_setup resume
+# 网关已停止时再启动一次；网关仍在线则无需重复 Background
+.\scripts\start-daily.ps1 -Mode Background
+.\scripts\start-daily.ps1 -Mode Status
+```
+
+resume 只登记原配置和原实例对应的请求，由在线且未暂停的网关核对后启动 Chrome；命令本身不创建后台浏览器。记录恢复请求后再执行 Stop/Disable 会取消未消费请求。必须取得新的同实例 Native 连接、Poe READY，以及 `daily-extension-maintenance-v1` / `daily-maintenance-20260924-v2`，才算新能力生效；版本号和用户口头确认不能替代实际检查。
+
+### 后续同版本组件的自动重载
+
+只适用于已加载上述能力、空闲且所有浏览器窗口均可确认归属的专用实例。维护不允许任意脚本、URL、Profile 或扩展 ID；改 manifest/权限仍走原显式升级流程。先备份，再准备维护；`prepare` 返回本次唯一 request_id，新收件仍由服务持久保存、浏览器暂不领取。仅在准备成功后替换已审查的组件，并使用对应的实际构建标记：
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -m bridge.daily_extension_maintenance prepare
+$bridgeMaintenanceRequest = '本次prepare返回的request_id'
+.\.venv\Scripts\python.exe -X utf8 -m bridge.daily_extension_maintenance reload --request-id $bridgeMaintenanceRequest --expect-build daily-maintenance-20260924-v2
+.\.venv\Scripts\python.exe -X utf8 -m bridge.daily_extension_maintenance status
+```
+
+后续 worker 或静态依赖改版时必须同步更新实际构建标记，上例标记仅对应本版。只有新 worker、实际 update 事件、同网关连接及登录检查通过后，才能完成并恢复领取：
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -m bridge.daily_extension_maintenance complete --request-id $bridgeMaintenanceRequest
+```
+
+如本次还需正常退出，改为一次 `complete --request-id $bridgeMaintenanceRequest --quiesce`，确认退出/0进程/正常状态后按前节 resume，不能同时执行两种完成方式。`status` 只查看持久记录，历史 VERIFIED 不代表当前在线。重载许可发出后结果不明不得重复 reload；跨网关或原浏览器已退出且缺少更新证明时仍需保留暂停核对，本版没有自动核销此类未知记录的通用流程。维护时真实新文字/附件保存目前只有离线验证。
 
 已有图片实例也按上述 `migrate-images`→`migrate-image-browser` 顺序检查兼容结构，再合并自己的模型目录，正常恢复服务。不能整目录覆盖 `.local`，不能用源码 zip 重置运行数据或将原未知任务重新排队。新用户先使用常规入口，专用模式的完整引导及真实重登恢复留待后续版本。

@@ -85,6 +85,24 @@ class DailyPostTests(unittest.TestCase):
         self.assertEqual(self.rows('SELECT * FROM daily_files ORDER BY rowid'), rows)
         self.assertEqual(self.rows('SELECT * FROM tasks'), [])
 
+    def test_post_newlines_normalize_but_attachment_bytes_are_unchanged(self):
+        self.service.handle(self.incoming(post('甲\r\n乙\r丙')))
+        self.assertEqual(self.rows('SELECT question FROM daily_batches')[0]['question'],'甲\n乙\n丙')
+        contents={'file_first':b'A\r\nB\x00C','file_second':b'D\rE'}
+        downloads,_=self.downloads(contents)
+        while downloads.poll_once():pass
+        from bridge.daily_files import spool_root
+        ref=json.loads(self.rows('SELECT spool_ref FROM daily_batches')[0]['spool_ref'])
+        for row in self.rows('SELECT * FROM daily_files'):
+            self.assertEqual((spool_root(self.store)/ref['storage_id']/(row['local_ref']+'.bin')).read_bytes(),contents[row['resource_key']])
+
+    def test_invalid_post_control_does_not_partially_add_its_files(self):
+        self.f.message('keep')
+        result=self.service.handle(self.incoming(post('invalid\x01body')))
+        self.assertEqual(result['code'],'FEISHU_POST_INVALID')
+        self.assertEqual(self.rows('SELECT question FROM daily_batches')[0]['question'],'keep')
+        self.assertEqual(self.rows('SELECT * FROM daily_files'),[])
+
     def test_unknown_node_rejects_whole_message_without_partial_files(self):
         doc = post()
         doc['content'][0].append({'tag': 'unknown', 'secret': 'do not drop me'})

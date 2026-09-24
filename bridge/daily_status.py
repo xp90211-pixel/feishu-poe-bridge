@@ -11,12 +11,13 @@ def stop_requested(connection, run_id):
     return type(value) is dict and value.get('run_id')==run_id and value.get('requested') is True
 
 
-def request_stop(store, *, review_task_id=None, lost_document_task_id=None):
+def request_stop(store, *, review_task_id=None, lost_document_task_id=None, expected_run_id=None):
     """Stop only the current idle daily run; never kill a process or a question."""
     require(review_task_id is None or lost_document_task_id is None, 'DAILY_STOP_REVIEW_CONFLICT')
     with store.transaction() as c:
         row=c.execute("SELECT value FROM runtime_health WHERE key='daily_gateway'").fetchone()
         value=json.loads(row[0]) if row else {}
+        require(expected_run_id is None or value.get('run_id')==expected_run_id, 'DAILY_SERVICE_RUN_CHANGED')
         if value.get('state') in (None,'CLOSED','FAILED'):
             return {'ok':True,'code':'DAILY_SERVICE_NOT_RUNNING'}
         require(value.get('mode')=='daily' and value.get('state')=='RUNNING'
@@ -86,6 +87,11 @@ def availability(connection, *, now=None):
 def execution_notice(connection):
     state=availability(connection)
     if not state['feishu_connected']:return '飞书服务尚未就绪，已接收的问题会保存在队列中。'
+    from .daily_extension_maintenance import blocked
+    from .domain import BridgeError
+    try:maintenance=blocked(connection)
+    except (BridgeError, ValueError, TypeError):maintenance=True
+    if maintenance:return '网页执行端正在维护；新问题和附件继续保存，维护核验完成后按原话题排队执行。'
     if state['poe_page_state'] in ('LOGIN_REQUIRED','REVIEW_REQUIRED','EXIT_REQUESTED','MANUAL_LOGIN','STOPPING','STOP_REQUESTED'):
         return '专用 Poe 登录尚未就绪，相关接单和执行已暂停，原排队任务保留。'
     if state['extension_state']!='CONNECTED':return '网页执行端尚未连接，问题会保存在队列中。'

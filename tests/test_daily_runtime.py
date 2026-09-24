@@ -1,10 +1,12 @@
 """Daily service with real pinned SDK tasks and a synthetic socket, no network."""
 import asyncio
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 import io
 import json
+import os
 from pathlib import Path
 import socket
+import sqlite3
 import threading
 import time
 import unittest
@@ -97,6 +99,20 @@ class DailyRuntimeTests(unittest.TestCase):
         with closing(self.store.connect()) as c:
             return json.loads(c.execute("SELECT value FROM runtime_health WHERE key='daily_gateway'").fetchone()[0])
 
+    def test_health_identifies_the_live_launcher_worker_and_current_process(self):
+        runtime = self.runtime()
+        runtime.launcher_worker_id = 'a'*32
+        with AttachmentSdkSession(runtime, client_factory=self.factory, startup_timeout=4, shutdown_timeout=.5):
+            value = self.health()
+            self.assertEqual(value['launcher_worker_id'], 'a'*32)
+            self.assertEqual(value['process_id'], os.getpid())
+            self.assertEqual(value['run_id'], runtime.run_id)
+            self.assertEqual(value['prebind_capability'], 'daily-prebind-cleanup-v1')
+            self.assertEqual(value['close_capability'], 'daily-result-close-v1')
+            self.assertFalse(runtime.image_results.enabled)
+            self.assertEqual(value['models_capability'], 'daily-models-20260923-v1')
+            self.assertTrue(value['connected'])
+
     def lock_busy(self):
         with self.assertRaisesRegex(BridgeError,'GATEWAY_ALREADY_RUNNING'):
             with ProcessLock(self.root/'.local/gateway.lock'):pass
@@ -183,6 +199,11 @@ class DailyRuntimeTests(unittest.TestCase):
         next_session=self.connected()
         self.assertNotEqual(self.health()['run_id'],old_run)
         self.assertEqual(self.health()['state'],'RUNNING')
+        with self.assertRaisesRegex(BridgeError, 'DAILY_SERVICE_RUN_CHANGED'):
+            request_stop(self.store, expected_run_id=old_run)
+        self.assertTrue(self.health()['connected'])
+        self.assertEqual(request_stop(self.store, expected_run_id=self.health()['run_id'])['code'],
+                         'DAILY_SERVICE_STOP_REQUESTED')
         self.settled(next_session)
 
     def test_read_disconnect_keeps_runtime_and_reconnects_without_duplicate_inbound(self):
@@ -265,7 +286,7 @@ class DailyRuntimeTests(unittest.TestCase):
         finally:executor.__exit__(None,None,None)
         self.settled(session)
 
-    def test_video_upload_drains_before_unlock_and_restart_sends_saved_key_once(self):
+    def ready_video_upload(self):
         from bridge.daily_execution import DailyExecution
         from bridge.daily_video_results import DailyVideoResults,migrate_video_results
         from test_daily_video_results import video_record
@@ -277,28 +298,161 @@ class DailyRuntimeTests(unittest.TestCase):
         mid=results.finish(job['id'],job['lease'],'doc-1',17,transfer,3)
         DailyExecution(self.store).cleaned(job['id'],tab_id=17,document_id='doc-1')
         self.f.deliver()
+        return results,topic,mid
+
+    @contextmanager
+    def unrelated_writer(self,event_mutex=None):
+        held,release=threading.Event(),threading.Event();errors=[]
+        def write():
+            try:
+                with self.store.transaction() as c, event_mutex or nullcontext():
+                    c.execute("INSERT OR REPLACE INTO runtime_health VALUES('synthetic_writer_probe','{}')")
+                    held.set()
+                    if not release.wait(5):raise AssertionError('synthetic writer release timed out')
+            except BaseException as error:errors.append(error)
+        writer=threading.Thread(target=write,name='synthetic-unrelated-sqlite-writer')
+        writer.start()
+        try:
+            self.assertTrue(held.wait(5),'synthetic writer did not acquire SQLite write lock')
+            self.assertNotEqual(writer.ident,threading.get_ident())
+            yield
+        finally:
+            release.set();writer.join(5)
+            self.assertFalse(writer.is_alive(),'synthetic writer did not finish')
+            if errors:raise errors[0]
+
+    @contextmanager
+    def upload_lock_probe(self,runtime):
+        # Observe this store's actual transactions by calling thread. A fresh
+        # zero-timeout write attempt also detects unrelated background writers.
+        active=threading.local();original_transaction=self.store.transaction
+        @contextmanager
+        def transaction(*args,**kwargs):
+            with original_transaction(*args,**kwargs) as connection:
+                if not hasattr(active,'connections'):active.connections=[]
+                active.connections.append(connection)
+                try:yield connection
+                finally:active.connections.pop()
+
+        class EventMutex:
+            def __init__(self,lock):self.lock,self.owner=lock,None
+            def acquire(self,*args,**kwargs):
+                acquired=self.lock.acquire(*args,**kwargs)
+                if acquired:self.owner=threading.get_ident()
+                return acquired
+            def release(self):
+                self.owner=None
+                self.lock.release()
+            def __enter__(self):self.acquire();return self
+            def __exit__(self,*_):self.release()
+
+        mutex=EventMutex(runtime._event_mutex)
+        def assert_unlocked():
+            self.assertFalse(any(c.in_transaction for c in getattr(active,'connections',())),
+                             'UPLOAD_CALLER_DATABASE_TRANSACTION_HELD')
+            self.assertNotEqual(mutex.owner,threading.get_ident(),'UPLOAD_CALLER_EVENT_LOCK_HELD')
+        with patch.object(self.store,'transaction',transaction), patch.object(runtime,'_event_mutex',mutex):
+            yield assert_unlocked
+
+    def test_zero_timeout_upload_probe_misclassifies_an_unrelated_writer_as_upload_failure(self):
+        results,_,mid=self.ready_video_upload()
+        entered=threading.Event();errors=[];calls=[]
+        def upload(source,name):
+            calls.append(name)
+            with self.unrelated_writer():
+                try:
+                    # Exact old probe: this attempts a second SQLite writer;
+                    # it cannot establish which thread owns the existing one.
+                    with self.store.transaction(timeout_ms=0):pass
+                except sqlite3.OperationalError as error:
+                    errors.append(error)
+                    raise
+            entered.set()
+            return 'file_should_not_be_returned'
+        self.upload_video=upload
+        results.upload_once(self)
+        self.assertEqual(len(errors),1)
+        self.assertEqual(errors[0].sqlite_errorcode,sqlite3.SQLITE_BUSY)
+        self.assertEqual(str(errors[0]),'database is locked')
+        self.assertFalse(entered.is_set())
+        row=self.f.row('SELECT state,error_code FROM daily_video_results')
+        self.assertEqual(row,{'state':'UNKNOWN','error_code':'DAILY_VIDEO_UPLOAD_UNCERTAIN'})
+        self.assertEqual(self.f.row('SELECT state FROM outbox WHERE id=?',(mid,))['state'],'UNKNOWN')
+        results.upload_once(self)
+        self.assertEqual(len(calls),1)
+        print('CONTROLLED_UPLOAD_PROBE:',json.dumps({'exception_type':type(errors[0]).__name__,
+              'exception':str(errors[0]),'sqlite_errorcode':errors[0].sqlite_errorcode,
+              'entered':entered.is_set(),'upload_calls':len(calls),**row}),flush=True)
+
+    def test_upload_caller_probe_allows_unrelated_sqlite_and_event_lock_owners(self):
+        results,_,mid=self.ready_video_upload();runtime=self.runtime();uploads=[]
+        with self.upload_lock_probe(runtime) as assert_unlocked:
+            def upload(source,name):
+                with self.unrelated_writer(runtime._event_mutex):
+                    assert_unlocked()
+                    uploads.append(source.read(8192))
+                return 'file_unrelated_writer'
+            self.upload_video=upload
+            results.upload_once(self)
+        self.assertEqual(uploads,[b'abc'])
+        self.assertEqual(self.f.row('SELECT state,file_key FROM daily_video_results'),
+                         {'state':'STAGED','file_key':'file_unrelated_writer'})
+        self.assertEqual(self.f.row('SELECT state FROM outbox WHERE id=?',(mid,))['state'],'PENDING')
+
+    def reject_upload_with_caller_lock(self,kind):
+        results,_,mid=self.ready_video_upload();runtime=self.runtime();errors=[];uploads=[]
+        original_open=results._open
+        with self.upload_lock_probe(runtime) as assert_unlocked:
+            def upload(source,name):
+                try:assert_unlocked()
+                except AssertionError as error:errors.append(str(error));raise
+                uploads.append(source.read(8192))
+                return 'file_should_not_be_returned'
+            @contextmanager
+            def invalid_io_boundary(row):
+                # Deliberate negative control: hold a real lock on the actual
+                # caller around the external-upload boundary, then release it
+                # before production records the unconfirmed upload.
+                guard=self.store.transaction() if kind=='database' else runtime._event_mutex
+                with original_open(row) as source, guard:yield source
+            self.upload_video=upload
+            with patch.object(results,'_open',invalid_io_boundary):results.upload_once(self)
+        expected='UPLOAD_CALLER_DATABASE_TRANSACTION_HELD' if kind=='database' else 'UPLOAD_CALLER_EVENT_LOCK_HELD'
+        self.assertEqual(len(errors),1);self.assertIn(expected,errors[0])
+        self.assertEqual(uploads,[])
+        self.assertEqual(self.f.row('SELECT state,error_code FROM daily_video_results'),
+                         {'state':'UNKNOWN','error_code':'DAILY_VIDEO_UPLOAD_UNCERTAIN'})
+        self.assertEqual(self.f.row('SELECT state FROM outbox WHERE id=?',(mid,))['state'],'UNKNOWN')
+
+    def test_upload_caller_probe_rejects_real_database_transaction_held_during_io(self):
+        self.reject_upload_with_caller_lock('database')
+
+    def test_upload_caller_probe_rejects_real_event_lock_held_during_io(self):
+        self.reject_upload_with_caller_lock('event')
+
+    def test_video_upload_drains_before_unlock_and_restart_sends_saved_key_once(self):
+        _,topic,mid=self.ready_video_upload()
         entered,release=threading.Event(),threading.Event();uploads=[]
         runtime=self.runtime()
-        def upload(source,name):
-            with self.store.transaction(timeout_ms=0):pass
-            self.assertTrue(runtime._event_mutex.acquire(blocking=False))
-            runtime._event_mutex.release()
-            uploads.append(source.read(8192));entered.set();release.wait(5)
-            return 'file_runtime_result'
-        self.upload_video=upload
-        with patch.object(self,'runtime',return_value=runtime):session=self.connected()
-        try:
-            self.assertTrue(entered.wait(5))
-            with self.assertRaisesRegex(BridgeError,'DAILY_SERVICE_BUSY'):request_stop(self.store)
-            self.assertFalse(session.close(.05));self.lock_busy()
-        finally:release.set()
-        self.settled(session)
-        self.assertEqual(self.f.row('SELECT state FROM outbox WHERE id=?',(mid,))['state'],'PENDING')
-        again=self.connected()
-        self.until(lambda:self.f.row('SELECT state FROM daily_video_results')['state']=='CLEANED',8)
-        self.assertEqual(uploads,[b'abc'])
-        replies=[item for item in self.sent if item['msg_type']=='file']
-        self.assertEqual(len(replies),1)
-        self.assertEqual((replies[0]['chat_id'],replies[0]['thread_id']),(topic['chat_id'],topic['thread_id']))
-        self.assertEqual(json.loads(replies[0]['content']),{'file_key':'file_runtime_result'})
-        self.settled(again)
+        with self.upload_lock_probe(runtime) as assert_unlocked:
+            def upload(source,name):
+                assert_unlocked()
+                uploads.append(source.read(8192));entered.set();release.wait(5)
+                return 'file_runtime_result'
+            self.upload_video=upload
+            with patch.object(self,'runtime',return_value=runtime):session=self.connected()
+            try:
+                self.assertTrue(entered.wait(5))
+                with self.assertRaisesRegex(BridgeError,'DAILY_SERVICE_BUSY'):request_stop(self.store)
+                self.assertFalse(session.close(.05));self.lock_busy()
+            finally:release.set()
+            self.settled(session)
+            self.assertEqual(self.f.row('SELECT state FROM outbox WHERE id=?',(mid,))['state'],'PENDING')
+            again=self.connected()
+            self.until(lambda:self.f.row('SELECT state FROM daily_video_results')['state']=='CLEANED',8)
+            self.assertEqual(uploads,[b'abc'])
+            replies=[item for item in self.sent if item['msg_type']=='file']
+            self.assertEqual(len(replies),1)
+            self.assertEqual((replies[0]['chat_id'],replies[0]['thread_id']),(topic['chat_id'],topic['thread_id']))
+            self.assertEqual(json.loads(replies[0]['content']),{'file_key':'file_runtime_result'})
+            self.settled(again)

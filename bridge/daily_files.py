@@ -342,6 +342,8 @@ class DailyFileDownloads:
                 terminal = False
                 with self.store.transaction() as c:
                     batch = dict(c.execute('SELECT * FROM daily_batches WHERE id=?', (selected['id'],)).fetchone())
+                    if batch['state'] not in ('OPEN','DONE','FAILED','CANCELLED','EXPIRED','CLEANING'):
+                        continue  # A selected OPEN batch may since have been retained.
                     topic = self._topic(c, batch)
                     if not batch['spool_ref'] or not self._can_clean(c, batch):
                         continue

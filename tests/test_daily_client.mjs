@@ -10,11 +10,12 @@ test('hello identifies the updated result-reader implementation',async()=>{
 
 function fixture({file=false,failAt=null,disconnectAt=null,reconnect=false,dirty=null,observeError=false,
   optimistic=false,failState='NEEDS_REVIEW',cleanupError=null,video=false,badVideoAck=null,link=false,linkRecovery=null,
-  headless=false,recheck=null,delayMs=0,networkUntil=0,images=false,imageBrowser=false}={}) {
+  headless=false,recheck=null,delayMs=0,networkUntil=0,images=false,imageBrowser=false,prebind=false}={}) {
   const requests=[],actions=[],trace=[],tabUpdates=[],tabRemovals=[],windowCreates=[],storage={},
     sessionStorage={dailyOwnedTab:{id:7},dailyOwnedWindow:{id:4,tab_id:7}};
   let listener,onDisconnect,now=0,offered=false,frame=0,intents=0,observations=0;
   let imageReady=dirty?.result_wait?.state==='DELIVERING',imageCount=0;
+  let resultReader={tab_id:8,window_id:9,document_id:'new-read-only-document'},closing=null;
   let loginResult={ok:true,code:'HEADLESS_LOGIN_UI_READY'};
   const mid=video?'Gemini-Omni-1.1-Flash':images?'GPT-Image-2.5-Sunburst':'GPT-5.4-Nano',entry='https://poe.com/'+mid;
   const imageResults=[1,2].map(i=>({source_url:`https://pfst.cf2.poecdn.net/base/image/${String(i).padStart(64,'0')}?w=1024&h=1024&pmaid=12345`,width:1024,height:1024}));
@@ -29,7 +30,7 @@ function fixture({file=false,failAt=null,disconnectAt=null,reconnect=false,dirty
       if (message.action===disconnectAt) {queueMicrotask(onDisconnect);return;}
       let values={};
       if(message.action==='hello')values={session:'c'.repeat(32),run_id:'d'.repeat(32),dirty,link_recovery:linkRecovery,
-        result_wait_available:true,image_browser_available:imageBrowser,
+        result_wait_available:true,result_close_available:true,image_browser_available:imageBrowser,prebind_recovery_available:prebind,
         ...(headless?{headless_required:true}:{})};
       if(message.action==='peek')values={work_pending:!offered};
       if(message.action==='login_begin')values={check_id:'9'.repeat(32)};
@@ -42,9 +43,18 @@ function fixture({file=false,failAt=null,disconnectAt=null,reconnect=false,dirty
       if(message.action==='submitted')values={submitted:true};
       if(message.action==='wait_open')values={waiting:true};
       if(message.action==='wait_update')values={waiting:true,binding:message.binding};
-      if(message.action==='wait_reader')values={reader_phase:message.event==='create'?'CREATING':message.event==='refresh'?'REFRESHING':'BOUND'};
+      if(message.action==='wait_reader'){
+        values={reader_phase:message.event==='create'?'CREATING':message.event==='refresh'?'REFRESHING':'BOUND'};
+        if(['bind','refreshed'].includes(message.event))resultReader=message.reader;
+      }
       if(message.action==='wait_complete'){values={complete:true};imageReady=true;}
-      if(message.action==='wait_delivery')values={delivery_state:recheck==='delivery-unknown'?'UNKNOWN':imageBrowser&&imageCount<2?'PENDING':'SENT'};
+      if(message.action==='wait_delivery'){
+        closing??={version:1,reader:{phase:'NONE',document:resultReader},original:{phase:'NONE',document:null}};
+        values={closing:structuredClone(closing),delivery_state:recheck==='delivery-unknown'?'UNKNOWN':imageBrowser&&imageCount<2?'PENDING':'SENT'};
+      }
+      if(message.action==='wait_close'){
+        closing[message.role]={phase:message.stage,document:message.document};values={closing:structuredClone(closing)};
+      }
       if(message.action==='image_poll')values={image_read:imageReady&&imageCount<2?{
         transfer_id:String(imageCount+1).repeat(32),job,binding:{url:'https://poe.com/chat/abcdef1234',question_id:'message-100',answer_id:'message-101'},
         position:imageCount,image:imageResults[imageCount],delivery:imageCount===0?'link':'file',borrowed:true,reader:message.reader}:null};
@@ -73,7 +83,8 @@ function fixture({file=false,failAt=null,disconnectAt=null,reconnect=false,dirty
         +(badVideoAck==='video_chunk'?1:0)};
       if(message.action==='video_end')values={complete:badVideoAck!=='video_end'};
       if(message.action==='cleaned')values={cleaned:true};
-      if(message.action==='fail')values={state:failState};
+      if(message.action==='fail')values={state:failState,prebind_recovery:prebind&&failState==='FAILED'};
+      if(message.action==='prebind_release')values={released:true};
       queueMicrotask(()=>{trace.push('ack:'+message.action);listener({v:15,ok:true,seq:message.seq,...values});});
     }};
   const chrome={runtime:{lastError:null},permissions:{contains:async()=>true},
@@ -81,14 +92,14 @@ function fixture({file=false,failAt=null,disconnectAt=null,reconnect=false,dirty
       session:{get:async key=>({[key]:sessionStorage[key]}),set:async values=>Object.assign(sessionStorage,values),remove:async key=>{delete sessionStorage[key];}}},
     scripting:{executeScript:async()=>[{frameId:0,documentId:'Chrome-document-id',result:{present:true,task_id:job.task_id}}]},
     windows:{update:async()=>assert.fail('daily service must not restore or focus a browser window'),
-      getAll:async()=>recheck&&tabs.length===0?[]:[{id:4,type:'normal'}],
+      getAll:async()=>[...new Set(tabs.map(t=>t.windowId))].map(id=>({id,type:'normal'})),
       get:async id=>({id,type:'normal',incognito:false,state:'minimized',focused:false,tabs:tabs.filter(t=>t.windowId===id)}),
       create:async values=>{
         windowCreates.push(values);
         const tab=values.tabId?tabs.find(t=>t.id===values.tabId):{id:8,url:values.url,status:'complete',incognito:false};
         if(!values.tabId)tabs.push(tab);tab.windowId=5;
         return {id:5,tabs:[tab]};
-      }},
+      },remove:async id=>{trace.push('reader:close');if(recheck==='reader-close-unknown')throw new Error('close unknown');tabs=tabs.filter(t=>t.windowId!==id);}},
     tabs:{query:async()=>tabs,get:async id=>tabs.find(t=>t.id===id),update:async(id,values)=>{tabUpdates.push({id,...values});return Object.assign(tabs.find(t=>t.id===id),values);},
       create:async values=>{const tab={id:8,status:'complete',...values};tabs.push(tab);return tab;},
       remove:async id=>{tabRemovals.push(id);if(recheck==='original-close-unknown')throw new Error('lost close');tabs=tabs.filter(t=>t.id!==id);}}};
@@ -101,6 +112,7 @@ function fixture({file=false,failAt=null,disconnectAt=null,reconnect=false,dirty
     if(action==='verify_parameters')return {ok:true,verified:true,parameters:job.parameters};
     if(action==='ready')return {ok:true,ready:true};
     if(action==='verify_video_close'||action==='verify_result_close')return {ok:true,close_safe:true,page_cleanup_verified:false};
+    if(action==='observe')tabs.find(t=>t.id===client.tab).url='https://poe.com/chat/abcdef1234';
     if(action==='observe'&&recheck==='late'&&now<585000)return {ok:true,submitted:false,complete:false};
     if(action==='observe'&&recheck&&!(recheck==='incomplete'&&now>=301000))return {ok:true,submitted:true,complete:false,
       chat_url:'https://poe.com/chat/abcdef1234',question_id:'message-100',pending_answer_id:'message-101',pending_reason:'video_generating'};
@@ -118,6 +130,7 @@ function fixture({file=false,failAt=null,disconnectAt=null,reconnect=false,dirty
     if(action==='video_read')return args.offset===0?{ok:true,done:false,offset:0,size:3,data:'YWJj'}:
       {ok:true,done:true,size:3};
     if(action==='cleanup')return {ok:true,cleaned:true};
+    if(action==='prebind_empty')return {ok:true,code:'DAILY_PREBIND_EMPTY_VERIFIED',empty:true,read_only:true};
     if(action==='link_review_release')return {ok:true,cleaned:true};
     return {ok:true};
   };
@@ -126,9 +139,10 @@ function fixture({file=false,failAt=null,disconnectAt=null,reconnect=false,dirty
     ...(recheck?{resultCheck:options=>({
       reader:options.reader??{tab_id:8,window_id:9,document_id:'new-read-only-document'},
       open:async()=>{trace.push('reader:open');if(recheck==='create-unknown')throw new Error('creation unknown');
+        tabs.push({id:8,windowId:9,url:'https://poe.com/chat/abcdef1234',status:'complete',incognito:false});
         return {tab_id:8,window_id:9,document_id:'new-read-only-document'};},
-      prepareRefresh:async()=>{trace.push('reader:refresh-safe');},
-      refresh:async()=>({tab_id:8,window_id:9,document_id:'refreshed-'+now}),
+      prepareRefresh:async()=>{trace.push('reader:refresh-safe');if(!tabs.some(t=>t.id===8))throw new Error('missing reader');},
+      async refresh(){this.reader={tab_id:8,window_id:9,document_id:'refreshed-'+now};return this.reader;},
       inspect:async()=>{trace.push('reader:inspect');
         if(now<networkUntil)throw Object.assign(new Error('offline'),{code:'DAILY_RESULT_NETWORK_UNAVAILABLE'});
         if(now<delayMs||recheck==='incomplete'&&now<301000)return {ok:true,read_only:true,complete:false};
@@ -144,9 +158,118 @@ function fixture({file=false,failAt=null,disconnectAt=null,reconnect=false,dirty
       },
     })}:{})});
   const client=makeClient();
-  return {client,makeClient,setDirty:value=>{dirty=value;},setLinkRecovery:value=>{linkRecovery=value;},
+  return {client,makeClient,setDirty:value=>{
+    dirty=value;
+    if(value?.result_wait){
+      resultReader=value.result_wait.reader;closing=value.result_wait.closing??null;
+      if(resultReader&&!['REQUESTED','CLOSED'].includes(closing?.reader.phase)&&!tabs.some(t=>t.id===resultReader.tab_id))
+        tabs.push({id:resultReader.tab_id,windowId:resultReader.window_id,url:value.result_wait.binding.url,status:'complete',incognito:false});
+    }
+  },getClosing:()=>structuredClone(closing),setLinkRecovery:value=>{linkRecovery=value;},
     setLogin:value=>{loginResult=value;},requests,actions,trace,job,chrome,sessionStorage,tabUpdates,tabRemovals,windowCreates,getNow:()=>now};
 }
+
+test('failed init uses two empty proofs before releasing, without selecting files or submitting',async()=>{
+  const f=fixture({prebind:true,failAt:'init',failState:'FAILED',file:true});
+  await f.client.open();await f.client.step();
+  assert.equal(f.requests[0].prebind_capability,'daily-prebind-cleanup-v1');
+  assert.equal(f.actions.filter(a=>a==='prebind_empty').length,2);
+  assert.equal(f.requests.filter(r=>r.action==='prebind_release').length,1);
+  assert.equal(f.requests.some(r=>['bind','frame','intent','cleaned'].includes(r.action)),false);
+  assert.equal(f.actions.some(a=>['set_files','fill','submit'].includes(a)),false);
+  assert.equal(f.client.job,null);assert.equal(f.client.code,'POE_TEST_FAILURE');
+});
+
+test('navigation rejection on a verified empty target releases but a previous model URL is retained',async()=>{
+  for(const foreign of [false,true]){
+    const f=fixture({prebind:true,failState:'FAILED'}),tab=await f.chrome.tabs.get(7);
+    if(foreign)tab.url='https://poe.com/Grok-4.7';
+    f.chrome.tabs.update=async()=>{throw new Error('navigation failed');};
+    await f.client.open();await f.client.step();
+    assert.equal(f.requests.some(r=>r.action==='prebind_release'),!foreign);
+    assert.equal(f.actions.includes('submit'),false);assert.equal(f.tabRemovals.length,0);
+    if(foreign)assert.notEqual(f.client.job,null);
+  }
+});
+
+test('bundle injection failure can recover only after document-pinned installation and empty proof',async()=>{
+  const f=fixture({prebind:true,failState:'FAILED'});f.client.page=null;
+  const injections=[];let rejected=false;
+  f.chrome.scripting.executeScript=async value=>{
+    injections.push(value);
+    if(value.files&&!rejected){rejected=true;throw new Error('temporary injection failure');}
+    return [{frameId:0,documentId:'same-document',result:value.files?undefined:value.args
+      ?{ok:true,code:'DAILY_PREBIND_EMPTY_VERIFIED',empty:true,read_only:true}
+      :{url:f.job.target_url,legacy:false}}];
+  };
+  await f.client.open();await f.client.step();
+  assert.equal(f.requests.filter(r=>r.action==='prebind_release').length,1);
+  assert.equal(f.requests.some(r=>r.action==='bind'),false);
+  assert.equal(injections.filter(x=>x.args).length,2);
+  for(const value of injections.filter(x=>x.args||x.files&&x.target.documentIds))
+    assert.deepEqual(value.target.documentIds,['same-document']);
+});
+
+test('reconnect retires an unbound home claim only with two unchanged empty-home document proofs',async()=>{
+  for(const changed of [false,true]){
+    const f=fixture({prebind:true}),tab=await f.chrome.tabs.get(7);tab.url='https://poe.com/';
+    f.setDirty({task_id:f.job.task_id,tab_id:7,document_id:null,task_state:'QUEUED',job:f.job,prebind_recovery:true});
+    let samples=0;
+    f.chrome.scripting.executeScript=async value=>{
+      samples++;
+      if(samples===2)assert.deepEqual(value.target.documentIds,['home-document']);
+      return [{frameId:0,documentId:changed&&samples===2?'new-document':'home-document',
+        result:{ok:true,code:'DAILY_IDLE_HOME_VERIFIED'}}];
+    };
+    if(changed)await assert.rejects(f.client.open(),{code:'DAILY_IDLE_HOME_UNVERIFIED'});
+    else await f.client.open();
+    assert.equal(samples,2);assert.equal(f.requests.some(r=>r.action==='prebind_release'),!changed);
+    assert.equal(f.requests.some(r=>r.action==='poll'),false);assert.equal(f.actions.length,0);
+    f.client.disconnect();
+  }
+});
+
+test('unbound cleanup preserves occupancy on foreign draft, window ownership change or second proof failure',async()=>{
+  for(const mode of ['draft','window','second']){
+    const f=fixture({prebind:true,failState:'FAILED',failAt:'init'}),page=f.client.page;let samples=0;
+    f.client.page=async(action,...args)=>{
+      if(action==='init'&&mode==='window')f.sessionStorage.dailyOwnedWindow={id:20,tab_id:7};
+      if(action==='prebind_empty'&& (mode==='draft'||mode==='second'&&++samples===2))
+        return {ok:false,code:'DAILY_PAGE_DRAFT_NOT_EMPTY'};
+      return page(action,...args);
+    };
+    await f.client.open();await f.client.step();
+    assert.equal(f.requests.some(r=>r.action==='prebind_release'),false);
+    assert.notEqual(f.client.job,null);assert.equal(f.tabRemovals.length,0);
+  }
+});
+
+test('lost bind or release acknowledgement never retries the original task or substitutes generic cleanup',async()=>{
+  for(const disconnectAt of ['bind','prebind_release']){
+    const f=fixture({prebind:true,failState:'FAILED',disconnectAt,failAt:disconnectAt==='prebind_release'?'init':null});
+    await f.client.open();await f.client.step();
+    assert.equal(f.requests.filter(r=>r.action===disconnectAt).length,1);
+    assert.equal(f.actions.includes('submit'),false);assert.equal(f.requests.some(r=>r.action==='cleaned'),false);
+    assert.notEqual(f.client.job,null);
+    if(disconnectAt==='bind')assert.equal(f.actions.includes('prebind_empty'),false);
+  }
+});
+
+test('a stalled prebind page read times out without releasing or retrying the task',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f=fixture({prebind:true,failState:'FAILED'});f.client.page=null;
+  let rejected=false,started=false;
+  f.chrome.scripting.executeScript=async options=>{
+    if(options.files&&!rejected){rejected=true;throw new Error('injection failed');}
+    started=true;return new Promise(()=>{});
+  };
+  await f.client.open();const work=f.client.step();
+  while(!started)await new Promise(resolve=>setImmediate(resolve));
+  t.mock.timers.tick(10001);await work;
+  assert.equal(f.requests.some(r=>r.action==='prebind_release'),false);
+  assert.notEqual(f.client.job,null);assert.equal(f.client.running,false);
+  assert.equal(f.requests.filter(r=>r.action==='poll').length,1);
+});
 
 test('image completion sends all bound sources through the image protocol once, never the text or video result protocol',async()=>{
   const f=fixture({images:true,file:true});await f.client.open();await f.client.step();
@@ -205,6 +328,123 @@ test('committed image delivery reconnects with the same pair and does not repeat
   assert.equal(f.requests.some(x=>['wait_complete','intent','complete','images_complete'].includes(x.action)),false);
   assert.equal(f.actions.includes('submit'),false);assert.equal(f.requests.filter(x=>x.action==='image_release').length,2);
   assert.equal(f.trace.includes('reader:open'),false);f.client.disconnect();
+});
+
+async function committedDelivery(options={},readerPhase='NONE',originalPhase='NONE'){
+  const f=fixture({recheck:'success',...options});
+  const binding={url:'https://poe.com/chat/abcdef1234',question_id:'message-100',answer_id:'message-101'};
+  const reader={window_id:9,tab_id:8,document_id:'new-read-only-document'};
+  const original={window_id:4,tab_id:7,document_id:'Chrome-document-id'};
+  const closing={version:1,reader:{phase:readerPhase,document:reader},
+    original:{phase:originalPhase,document:originalPhase==='NONE'?null:original}};
+  (await f.chrome.tabs.get(7)).url=binding.url;
+  const dirty={task_id:f.job.task_id,task_state:'SUCCEEDED',tab_id:7,document_id:original.document_id,
+    result_wait:{state:'DELIVERING',job:f.job,binding,reader,original,closing}};
+  f.setDirty(dirty);
+  return {...f,dirty,reader,original,binding};
+}
+
+test('committed text and video delivery resumes without re-reading answers or downloading',async()=>{
+  for(const video of [false,true]){
+    const f=await committedDelivery({video});await f.client.open();
+    assert.equal(f.client.completed,1,f.client.code);
+    assert.equal(f.trace.includes('reader:inspect'),false);
+    assert.equal(f.requests.some(r=>['wait_complete','wait_video_begin','intent','complete','video_begin'].includes(r.action)),false);
+    assert.equal(f.actions.some(a=>['fill','submit','video_open'].includes(a)),false);
+    assert.deepEqual(f.requests.filter(r=>r.action==='wait_close').map(r=>[r.role,r.stage]),[
+      ['reader','PREPARED'],['reader','REQUESTED'],['reader','CLOSED'],
+      ['original','PREPARED'],['original','REQUESTED'],['original','CLOSED']]);
+    f.client.disconnect();
+  }
+});
+
+test('Host close requests with already absent pages resume only confirmation and release',async()=>{
+  for(const [readerPhase,originalPhase] of [['REQUESTED','NONE'],['CLOSED','REQUESTED'],['CLOSED','CLOSED']]){
+    const f=await committedDelivery({},readerPhase,originalPhase);
+    if(originalPhase!=='NONE'){await f.chrome.tabs.remove(7);f.tabRemovals.length=0;}
+    await f.client.open();assert.equal(f.client.completed,1);
+    assert.equal(f.trace.includes('reader:close'),false);
+    assert.equal(f.tabRemovals.length,originalPhase==='NONE'?1:0);
+    assert.equal(f.requests.filter(r=>r.action==='wait_release').length,1);
+    f.client.disconnect();
+  }
+});
+
+test('REQUESTED persisted before remove still closes a freshly verified owned page on recovery',async()=>{
+  for(const role of ['reader','original']){
+    const f=await committedDelivery({},role==='reader'?'REQUESTED':'CLOSED',role==='original'?'REQUESTED':'NONE');
+    if(role==='reader')await f.chrome.tabs.create({id:8,windowId:9,url:f.binding.url,incognito:false});
+    await f.client.open();assert.equal(f.client.completed,1,f.client.code);
+    assert.equal(f.trace.filter(x=>x==='reader:close').length,role==='reader'?1:0);
+    assert.equal(f.tabRemovals.filter(id=>id===7).length,1);
+    assert.equal(f.requests.filter(r=>r.action==='wait_close'&&r.role===role&&r.stage==='REQUESTED').length,1);
+    assert.equal(f.requests.some(r=>r.action==='wait_complete'),false);f.client.disconnect();
+  }
+});
+
+test('missing reader without requested close and an altered original document never release',async()=>{
+  for(const scenario of ['reader-missing','original-foreign']){
+    const f=await committedDelivery({},scenario==='reader-missing'?'PREPARED':'CLOSED',scenario==='original-foreign'?'REQUESTED':'NONE');
+    if(scenario==='reader-missing'){await f.chrome.windows.remove(9);f.trace.length=0;}
+    else f.client.page=async()=>{throw Object.assign(new Error('changed'),{code:'DAILY_DOCUMENT_CHANGED'});};
+    await assert.rejects(f.client.open());
+    assert.equal(f.requests.some(r=>r.action==='wait_release'),false);
+    assert.equal(f.trace.includes('reader:close'),false);assert.equal(f.tabRemovals.length,0);f.client.disconnect();
+  }
+});
+
+test('lost close intent acknowledgement keeps the page and resumes its one safe close',async()=>{
+  const f=await committedDelivery(),request=f.client.request.bind(f.client);let dropped=false;
+  f.client.request=async(action,fields)=>{
+    const reply=await request(action,fields);
+    if(!dropped&&action==='wait_close'&&fields.stage==='REQUESTED'){
+      dropped=true;f.client.disconnect();throw Object.assign(new Error('lost ack'),{code:'DAILY_NATIVE_DISCONNECTED'});
+    }
+    return reply;
+  };
+  await assert.rejects(f.client.open());assert.equal(f.trace.includes('reader:close'),false);
+  f.dirty.result_wait.closing=f.getClosing();f.setDirty(f.dirty);
+  const next=f.makeClient();await next.open();assert.equal(next.completed,1);
+  assert.equal(f.trace.filter(x=>x==='reader:close').length,1);
+  assert.equal(f.requests.some(r=>r.action==='wait_complete'),false);next.disconnect();
+});
+
+test('a foreign tab added while Native close acknowledgement is pending blocks window removal',async()=>{
+  const f=await committedDelivery(),request=f.client.request.bind(f.client);
+  const factory=f.client.resultCheck;
+  f.client.resultCheck=options=>{
+    const reader=factory(options),prepare=reader.prepareRefresh;
+    reader.prepareRefresh=async()=>{
+      await prepare();
+      if((await f.chrome.tabs.query({})).filter(t=>t.windowId===9).length!==1)
+        throw Object.assign(new Error('mixed window'),{code:'DAILY_WAIT_READER_CHANGED'});
+    };return reader;
+  };
+  f.client.request=async(action,fields)=>{
+    const reply=await request(action,fields);
+    if(action==='wait_close'&&fields.role==='reader'&&fields.stage==='REQUESTED')
+      await f.chrome.tabs.create({id:99,windowId:9,url:'https://example.com'});
+    return reply;
+  };
+  await assert.rejects(f.client.open(),{code:'DAILY_WAIT_READER_CHANGED'});
+  assert.equal(f.trace.includes('reader:close'),false);assert.equal(f.requests.some(r=>r.action==='wait_release'),false);
+  f.client.disconnect();
+});
+
+test('lost release acknowledgement leaves no new result request or duplicate close on next hello',async()=>{
+  const f=await committedDelivery({},'CLOSED','CLOSED');await f.chrome.tabs.remove(7);f.tabRemovals.length=0;
+  const request=f.client.request.bind(f.client);
+  f.client.request=async(action,fields)=>{
+    const reply=await request(action,fields);
+    if(action==='wait_release'){
+      f.setDirty(null);f.client.disconnect();throw Object.assign(new Error('lost ack'),{code:'DAILY_NATIVE_DISCONNECTED'});
+    }
+    return reply;
+  };
+  await assert.rejects(f.client.open());const next=f.makeClient();await next.open();
+  assert.equal(f.requests.filter(r=>r.action==='wait_release').length,1);
+  assert.equal(f.requests.some(r=>r.action==='wait_complete'),false);
+  assert.equal(f.tabRemovals.length,0);assert.equal(f.trace.includes('reader:close'),false);next.disconnect();
 });
 
 test('headless checks login before claim and never creates new login pages during idle polling',async()=>{

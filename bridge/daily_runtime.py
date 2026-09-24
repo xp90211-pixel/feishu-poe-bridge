@@ -1,6 +1,7 @@
 """Standalone daily intake/outbox/download workers, paired with the pinned SDK."""
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import threading
 import time
@@ -12,6 +13,8 @@ from .daily_video_results import DailyVideoResults, CAPABILITY, REFERENCE_CAPABI
 from .daily_image_results import DailyImageResults
 from .daily_image_browser import CAPABILITY as IMAGE_BROWSER_CAPABILITY
 from .daily_model_support import CAPABILITY as MODELS_CAPABILITY
+from .daily_execution import PREBIND_CAPABILITY
+from .daily_answer_wait import CLOSE_CAPABILITY
 from .daily_store import require
 from .daily_status import stop_requested
 from .domain import BridgeError
@@ -67,13 +70,16 @@ class DailyGatewayRuntime:
             require(self._gateway_owned,'DAILY_GATEWAY_LOCK_REQUIRED')
             state=self.status
             value={'mode':'daily','state':state['state'],'connected':self._connection=='connected',
+                   'process_id':os.getpid(),'launcher_worker_id':getattr(self,'launcher_worker_id',None),
                    'run_id':self.run_id,'app_id':self.config.app_id,'tenant_key':self.config.tenant_key,
                    'extension_id':self.config.extension_id,'heartbeat':time.time(),
                    'poe_send_enabled':state['poe_send_enabled'],
                    'video_capability':CAPABILITY if self.video_results.enabled else None,
                    'reference_capability':REFERENCE_CAPABILITY if self.video_results.enabled else None,
-                   'models_capability':MODELS_CAPABILITY if self.image_results.enabled else None,
+                   'models_capability':MODELS_CAPABILITY,
                    'image_capability':IMAGE_BROWSER_CAPABILITY if self.image_results.browser_enabled else None,
+                   'prebind_capability':PREBIND_CAPABILITY,
+                   'close_capability':CLOSE_CAPABILITY,
                    'file_cleanup_codes':state['file_cleanup_codes']}
             with self.store.transaction() as c:
                 if stop_requested(c,self.run_id):

@@ -34,6 +34,13 @@ export function installDailyContent() {
         if (current) return error('DAILY_PAGE_ALREADY_IN_USE');
         return page.inspectExistingVideo(args.binding,args.deadline_ms);
       }
+      if (action==='prebind_empty') {
+        if (receiver || selected || recovery || current && JSON.stringify(current)!==JSON.stringify(args.job))
+          return error('DAILY_PREBIND_PAGE_CHANGED');
+        const result=await page.verifyUnbound(args.job);
+        if (result.ok) current=null;
+        return result;
+      }
       if (action==='recovery_init' || action==='link_review_init') {
         if (current) return error('DAILY_PAGE_ALREADY_IN_USE');
         const candidate=structuredClone(args.job);

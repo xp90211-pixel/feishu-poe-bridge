@@ -49,6 +49,27 @@ class GateTests(unittest.TestCase):
         token = self.f.call('login_begin')['check_id']
         return self.f.call('login_report', check_id=token, report=value or report())
 
+    def test_new_text_cold_peek_and_login_claim_do_not_require_image_tables(self):
+        from bridge.daily_model_support import CAPABILITY
+        self.f.f.use_current_catalog()
+        sid=self.f.f.message('synthetic cold start')['session_id'];self.f.f.deliver()
+        self.f.f.select_model(sid,'GPT-6-Astra')
+        self.f.f.service.accept_card(self.f.f.callback(sid));self.f.f.deliver()
+        from bridge.daily_browser_wake import DailyBrowserWake
+        from bridge.daily_config import DailyConfig
+        wake=DailyBrowserWake(self.f.f.store,self.f.f.catalog,DailyConfig('app','tenant','a'*32))
+        with self.f.f.store.connect() as c:self.assertTrue(wake.demand(c))
+        self.assertFalse(self.f.call('peek')['work_pending'])  # Old worker capability.
+        self.host.close();self.f.health(models_capability=CAPABILITY)
+        self.host=self.f.host=DailyNativeHost(self.f.root,'chrome-extension://'+'a'*32+'/',headless_gate=self.gate)
+        self.addCleanup(self.host.close);self.f.session=None
+        self.f.call('hello',headless_capability='dedicated-headless-v1',models_capability=CAPABILITY)
+        self.assertFalse(self.host.image_results.enabled)
+        self.assertTrue(self.f.call('peek')['work_pending'])
+        with self.assertRaisesRegex(BridgeError,'LOGIN_PROOF_REQUIRED'):self.f.call('poll',tab_id=17)
+        self.assertTrue(self.login()['login_ready'])
+        self.assertEqual(self.f.call('poll',tab_id=17)['job']['model']['id'],'GPT-6-Astra')
+
     def test_queued_work_survives_missing_expired_and_replayed_login_proof(self):
         self.f.f.start()
         original = self.f.f.row('SELECT * FROM tasks')
@@ -414,9 +435,10 @@ class CutoverTests(unittest.TestCase):
         ext=self.root/'.local/headless-lab/extension';ext.mkdir(parents=True,exist_ok=True)
         write_json(ext/'manifest.json',{'version':'1.0.25','key':'original-public-key'})
         source=self.root/'extension';source.mkdir()
-        for name in ('daily-headless-worker.mjs','daily-page.mjs'):
+        for name in ('daily-headless-worker.mjs','daily-client.mjs','daily-page.mjs'):
             (ext/name).write_text('old source',encoding='utf-8')
             (source/name).write_text('fixed source',encoding='utf-8')
+        (source/'daily-extension-maintenance.mjs').write_text('new maintenance dependency',encoding='utf-8')
         return launch,ext
 
     def test_explicit_revision_archives_failed_start_and_preserves_original_configuration(self):
@@ -428,6 +450,9 @@ class CutoverTests(unittest.TestCase):
         self.assertFalse((self.root/'.local/daily-headless-launch.json').exists())
         self.assertNotEqual(plan['config']['binding_id'],launch['binding_id'])
         self.assertEqual(read_json(ext/'manifest.json')['key'],'original-public-key')
+        self.assertEqual((ext/'daily-extension-maintenance.mjs').read_text(encoding='utf-8'), 'new maintenance dependency')
+        self.assertEqual((ext/'daily-client.mjs').read_text(encoding='utf-8'), 'fixed source')
+        self.assertEqual((Path(plan['revision_backup'])/'daily-client.mjs').read_text(encoding='utf-8'), 'old source')
         self.assertEqual(settings(self.root),self.f.config)
         self.assertEqual(read_json(self.root/'.local/daily-service.json'),self.service)
         with self.assertRaisesRegex(BridgeError,'REVISION_NOT_PERMITTED'):revise(self.root)

@@ -547,5 +547,33 @@ class BrowserImageTests(unittest.TestCase):
         self.assertEqual(self.row('SELECT state FROM outbox WHERE id=?',(self.mids[0],))['state'],'WAITING_FILE')
         self.assertFalse(self.f.uploads)
 
+    def test_successful_head_after_transient_failure_counts_the_one_delivered_link(self):
+        from bridge.daily_image_results import status_text
+        self.start();self.browser.defer(self.transfer,'DAILY_IMAGE_PUBLIC_LINK_NETWORK_WAIT')
+        self.browser.release(self.transfer,self.reader,closed=True);self.now+=60
+        with self.store.transaction() as c:offer=self.browser.claim(c)
+        self.transfer=offer['transfer_id']
+        self.browser.bind_reader(self.transfer,'created',{**self.reader,'document_id':None})
+        self.browser.bind_reader(self.transfer,'bound',self.reader)
+        self.browser.link(self.transfer,self.reader,dict(available=True,source_url=image_item()['source_url'],mime='image/webp',checked_at_ms=int(self.now*1000)))
+        self.browser.release(self.transfer,self.reader,closed=True);self.f.f.deliver()
+        self.assertIsNone(self.row('SELECT error_code FROM daily_image_deliveries')['error_code'])
+        with self.store.connect() as c:self.assertIn('链接已回传1条',status_text(c,self.f.job['id']))
+        self.assertFalse(self.f.uploads);self.assertEqual(self.row('SELECT count(*) n FROM tasks')['n'],1)
+
+    def test_unavailable_link_notice_is_not_counted_as_a_delivered_usable_link(self):
+        from bridge.daily_image_results import status_text,_new_delivery
+        self.start()
+        # Synthetic existing original-file delivery makes the link path send a
+        # notice rather than staging a second file. Its unavailable code stays.
+        with self.store.transaction() as c:
+            topic=dict(c.execute('SELECT * FROM daily_sessions').fetchone())
+            _new_delivery(c,topic,self.f.job['id'],0,'file',self.now)
+        self.assertFalse(self.unavailable()['read_file'])
+        self.browser.release(self.transfer,self.reader,closed=True);self.f.f.deliver()
+        self.assertEqual(self.row('SELECT error_code FROM daily_image_deliveries WHERE outbox_id=?',(self.mids[0],))['error_code'],
+                         'DAILY_IMAGE_LINK_UNAVAILABLE_ORIGINAL_QUEUED')
+        with self.store.connect() as c:self.assertIn('链接已回传0条',status_text(c,self.f.job['id']))
+
 
 if __name__=='__main__':unittest.main()

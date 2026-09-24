@@ -1,0 +1,137 @@
+"""Explicit normal-exit resume, consumed once by the live gateway lifecycle."""
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import time
+import uuid
+
+from .daily_headless import read_health
+from .daily_store import DailyMaintenanceStore, encoded, require
+from .lock import ProcessLock
+
+KEY = 'daily_headless_resume'
+
+
+def read(c, key):
+    row = c.execute('SELECT value FROM runtime_health WHERE key=?', (key,)).fetchone()
+    value = json.loads(row[0]) if row else {}
+    require(type(value) is dict, 'DAILY_HEADLESS_RESUME_STATE_INVALID')
+    return value
+
+
+def configuration(config):
+    return {k: v for k, v in config.items() if k != 'paused'}
+
+
+def stopped(c, config, launch):
+    # A queue/WAITING_FILE may need this browser to make progress. They are not
+    # active execution and cannot be an idle prerequisite for explicit resume.
+    # Cutover/quiesce keep their separate, stricter empty-queue boundary.
+    require(c.execute('SELECT clean FROM daily_executor WHERE id=1').fetchone()[0] == 1
+            and not c.execute("SELECT 1 FROM tasks WHERE state='RUNNING'").fetchone()
+            and not c.execute("SELECT 1 FROM tasks t JOIN daily_jobs j ON j.task_id=t.id WHERE t.state='QUEUED' "
+                              "AND (j.phase!='QUEUED' OR j.submission_id IS NOT NULL)").fetchone()
+            and not c.execute("SELECT 1 FROM daily_files WHERE state='DOWNLOADING'").fetchone()
+            and not c.execute("SELECT 1 FROM outbox WHERE state='SENDING'").fetchone(),
+            'DAILY_HEADLESS_RESUME_BUSY')
+    checks = [('daily_image_reads', "state NOT IN ('CLOSED','WAIT_RETRY')"),
+              ('daily_video_results', "state IN ('RECEIVING','UPLOADING','RECOVERY_RECEIVING','CLEANING')"),
+              ('daily_image_deliveries', "state='UPLOADING'")]
+    for table, condition in checks:
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            require(not c.execute('SELECT 1 FROM ' + table + ' WHERE ' + condition).fetchone(),
+                    'DAILY_HEADLESS_RESUME_BUSY')
+    browser, stop = read_health(c), read(c, 'daily_headless_stop')
+    require(launch.get('binding_id') == config['binding_id'] and launch.get('mode') == 'headless'
+            and launch.get('state') == 'STARTED' and type(launch.get('pid')) is int and launch['pid'] > 0
+            and isinstance(launch.get('process_birth'), str) and launch['process_birth']
+            and isinstance(launch.get('launch_id'), str) and launch['launch_id']
+            and browser.get('state') == 'STOP_REQUESTED' and browser.get('shutdown_safe') is True
+            and all(browser.get(k) == v and stop.get(k) == v for k, v in {
+                'binding_id': config['binding_id'], 'launch_id': launch['launch_id'], 'browser_pid': launch['pid']}.items()),
+            'DAILY_HEADLESS_RESUME_INSTANCE_CHANGED')
+    require(read(c, 'daily_native').get('state') == 'CLOSED', 'DAILY_HEADLESS_RESUME_NATIVE_CONNECTED')
+    require(read(c, 'daily_browser_preference').get('enabled') is not False, 'DAILY_BROWSER_PAUSED_IN_EXTENSION')
+    return {'configuration': configuration(config), 'launch': launch, 'headless': browser, 'stop': stop}
+
+
+def record(c, value, decision):
+    c.execute('INSERT OR REPLACE INTO runtime_health VALUES(?,?)', (KEY, encoded(value)))
+    c.execute('INSERT INTO review_audit(object_type,object_id,previous_state,decision,created) VALUES(?,?,?,?,?)',
+              (KEY, value['request_id'], encoded(value), decision, time.time()))
+
+
+def cancel(root):
+    """Called while the startup config lock is held; Stop/Disable win permanently."""
+    path = Path(root) / '.local/state.sqlite3'
+    if not path.is_file():
+        return
+    store = DailyMaintenanceStore(path)
+    with store.transaction() as c:
+        value = read(c, KEY)
+        if value.get('state') == 'PREPARED':
+            record(c, {**value, 'state': 'CANCELLED'}, 'cancelled-by-stop-or-disable')
+
+
+def request(root):
+    """Validate the actual stopped instance and save intent; never launch Chrome."""
+    from .daily_startup import settings, read_json
+    from .headless_chrome import owned_processes, validate_metadata
+    root = Path(root).resolve()
+    store = DailyMaintenanceStore(root / '.local/state.sqlite3')
+    with ProcessLock(root / '.local/daily-headless-lifecycle.lock'), ProcessLock(root / '.local/daily-startup-config.lock'):
+        config = settings(root)
+        require(config and config.get('mode') == 'headless' and config['enabled'], 'DAILY_HEADLESS_NOT_ACTIVE')
+        launch = read_json(root / '.local/daily-headless-launch.json')
+        with closing(store.connect()) as c:
+            before = stopped(c, config, launch)
+        require(not owned_processes(config, prior_pid=launch['pid']), 'DAILY_HEADLESS_PROFILE_BUSY')
+        validate_metadata(root, config)
+        require(not owned_processes(config, prior_pid=launch['pid']), 'DAILY_HEADLESS_PROFILE_BUSY')
+        with store.transaction() as c:
+            require(stopped(c, config, launch) == before, 'DAILY_HEADLESS_RESUME_INSTANCE_CHANGED')
+            previous = read(c, KEY)
+            if previous.get('state') == 'PREPARED':
+                require(previous.get('context') == before, 'DAILY_HEADLESS_RESUME_INSTANCE_CHANGED')
+                return {'ok': True, 'code': 'DAILY_HEADLESS_RESUME_REQUESTED', 'request_id': previous['request_id']}
+            require(previous.get('state') != 'CONSUMED' or previous.get('context', {}).get('launch') != launch,
+                    'DAILY_HEADLESS_RESUME_ALREADY_CONSUMED')
+            value = {'state': 'PREPARED', 'request_id': uuid.uuid4().hex, 'context': before, 'requested_at': time.time()}
+            record(c, value, 'explicit-normal-exit-resume')
+        return {'ok': True, 'code': 'DAILY_HEADLESS_RESUME_REQUESTED', 'request_id': value['request_id']}
+
+
+def resume(runner, config, launch):
+    """Already under the lifecycle lock. Start in the gateway, never in the CLI."""
+    from .daily_startup import settings
+    from .daily_status import availability
+    with ProcessLock(runner.root / '.local/daily-startup-config.lock'):
+        current = settings(runner.root)
+        if not current or not current['enabled'] or current['paused']:
+            return 'DAILY_HEADLESS_PAUSED'
+        require(current == config, 'DAILY_HEADLESS_BINDING_CHANGED')
+        with closing(runner.store.connect()) as c:
+            value = read(c, KEY)
+            if value.get('state') != 'PREPARED':
+                return 'DAILY_HEADLESS_PAUSED'
+            require(stopped(c, config, launch) == value.get('context'), 'DAILY_HEADLESS_RESUME_INSTANCE_CHANGED')
+        require(not runner.owned(config, prior_pid=launch['pid']), 'DAILY_HEADLESS_PROFILE_BUSY')
+        runner.validate(runner.root, config)
+        require(not runner.owned(config, prior_pid=launch['pid']), 'DAILY_HEADLESS_PROFILE_BUSY')
+        if runner.process is not None and runner.process.pid == launch['pid']:
+            require(runner.process.poll() == 0, 'DAILY_HEADLESS_EXIT_UNCONFIRMED')
+        with runner.store.transaction() as c:
+            require(read(c, KEY) == value and stopped(c, config, launch) == value['context'],
+                    'DAILY_HEADLESS_RESUME_INSTANCE_CHANGED')
+            audit = c.execute('SELECT previous_state FROM review_audit WHERE object_type=? AND object_id=? AND decision=?',
+                              (KEY, value['request_id'], 'explicit-normal-exit-resume')).fetchall()
+            require(len(audit) == 1 and json.loads(audit[0][0]) == value, 'DAILY_HEADLESS_RESUME_AUDIT_REQUIRED')
+            gateway = read(c, 'daily_gateway')
+            require(availability(c, now=runner.clock())['feishu_connected'] and gateway.get('process_id') == os.getpid(),
+                    'DAILY_HEADLESS_RESUME_GATEWAY_OWNER_REQUIRED')
+            record(c, {**value, 'state': 'CONSUMED', 'gateway_run': gateway['run_id'], 'owner_pid': os.getpid()},
+                   'consumed-before-gateway-launch')
+        # Consumption commits before launch intent. A crash in either gap keeps
+        # the stopped/unknown state and cannot create a second start attempt.
+        return runner._start(config, 'headless', launch)

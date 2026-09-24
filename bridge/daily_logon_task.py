@@ -10,7 +10,10 @@ from .daily_store import require
 from .domain import BridgeError
 
 NAME = 'FeishuPoeBridgeDaily'
-DESCRIPTION = 'Feishu Poe Bridge daily logon listener v1'
+DESCRIPTION = 'Feishu Poe Bridge daily logon listener v3'
+LEGACY_DESCRIPTION = 'Feishu Poe Bridge daily logon listener v1'
+RESTART_INTERVAL, RESTART_COUNT = 'PT1M', '3'
+RECOVERY_BOUNDARY = '2026-01-01T00:00:00'
 NS = 'http://schemas.microsoft.com/windows/2004/02/mit/task'
 SETTINGS = {'MultipleInstancesPolicy':'IgnoreNew', 'DisallowStartIfOnBatteries':'false',
             'StopIfGoingOnBatteries':'false', 'AllowHardTerminate':'false',
@@ -19,7 +22,7 @@ SETTINGS = {'MultipleInstancesPolicy':'IgnoreNew', 'DisallowStartIfOnBatteries':
             'RunOnlyIfIdle':'false', 'WakeToRun':'false', 'ExecutionTimeLimit':'PT0S'}
 
 
-def definition(root, sid):
+def definition(root, sid, *, revision=3, enabled=True):
     root = Path(root).resolve()
     require(isinstance(sid, str) and re.fullmatch(r'S-1-[0-9-]+', sid), 'DAILY_LOGON_USER_INVALID')
     task = ET.Element('Task', {'xmlns':NS, 'version':'1.2'})
@@ -28,16 +31,28 @@ def definition(root, sid):
         value.text = text
         return value
     info = node(task, 'RegistrationInfo')
-    node(info, 'Description', DESCRIPTION)
-    trigger = node(node(task, 'Triggers'), 'LogonTrigger')
+    require(revision in (1, 2, 3), 'DAILY_LOGON_CONTRACT_INVALID')
+    node(info, 'Description', f'Feishu Poe Bridge daily logon listener v{revision}')
+    triggers = node(task, 'Triggers')
+    trigger = node(triggers, 'LogonTrigger')
     node(trigger, 'Enabled', 'true'); node(trigger, 'ExecutionTimeLimit', 'PT0S')
     node(trigger, 'UserId', sid); node(trigger, 'Delay', 'PT5S')
+    if revision == 3:
+        recovery = node(triggers, 'TimeTrigger')
+        repeat = node(recovery, 'Repetition')
+        node(repeat, 'Interval', 'PT1M'); node(repeat, 'StopAtDurationEnd', 'false')
+        node(recovery, 'StartBoundary', RECOVERY_BOUNDARY)
+        node(recovery, 'Enabled', 'true'); node(recovery, 'ExecutionTimeLimit', 'PT0S')
     principal = node(node(task, 'Principals'), 'Principal')
     principal.set('id', 'CurrentUser')
     node(principal, 'UserId', sid); node(principal, 'LogonType', 'InteractiveToken')
     node(principal, 'RunLevel', 'LeastPrivilege')
     settings = node(task, 'Settings')
-    for key, value in SETTINGS.items(): node(settings, key, value)
+    for key, value in SETTINGS.items():
+        node(settings, key, str(enabled).lower() if key == 'Enabled' else value)
+    if revision >= 2:
+        restart = node(settings, 'RestartOnFailure')
+        node(restart, 'Interval', RESTART_INTERVAL); node(restart, 'Count', RESTART_COUNT)
     actions = node(task, 'Actions'); actions.set('Context', 'CurrentUser')
     action = node(actions, 'Exec')
     node(action, 'Command', str(root / '.venv/Scripts/pythonw.exe'))
@@ -46,12 +61,12 @@ def definition(root, sid):
     return ET.tostring(task, encoding='unicode')
 
 
-def matches(root, sid, xml, contract=None):
+def matches(root, sid, xml, contract=None, *, revision=3):
     """Check the actual registered principal, triggers, action and lifecycle limits."""
     if not isinstance(xml, str) or len(xml) > 65536:
         return False
     try:
-        actual, expected = ET.fromstring(xml), ET.fromstring(definition(root, sid))
+        actual, expected = ET.fromstring(xml), ET.fromstring(definition(root, sid, revision=revision))
     except (ET.ParseError, BridgeError):
         return False
     def find(tree, path):
@@ -62,13 +77,16 @@ def matches(root, sid, xml, contract=None):
     if actual.tag != '{'+NS+'}Task': return False
     for path in ('Triggers', 'Principals', 'Actions'):
         item = find(actual, path)
-        if item is None or len(item) != 1: return False
+        if item is None or len(item) != (2 if path == 'Triggers' and revision == 3 else 1): return False
     fields = ['RegistrationInfo/Description', 'Triggers/LogonTrigger/Enabled',
               'Triggers/LogonTrigger/UserId', 'Triggers/LogonTrigger/Delay', 'Triggers/LogonTrigger/ExecutionTimeLimit',
               'Principals/Principal/UserId', 'Principals/Principal/LogonType',
               'Principals/Principal/RunLevel', 'Actions/Exec/Command',
               'Actions/Exec/Arguments', 'Actions/Exec/WorkingDirectory']
     fields += ['Settings/'+key for key in SETTINGS if key != 'Enabled']
+    if revision == 3:
+        fields += ['Triggers/TimeTrigger/'+key for key in ('StartBoundary','Enabled','ExecutionTimeLimit',
+                   'Repetition/Interval','Repetition/StopAtDurationEnd')]
     contract = contract if type(contract) is dict else {}
     for path in fields:
         value, wanted = text(actual, path), text(expected, path)
@@ -80,11 +98,27 @@ def matches(root, sid, xml, contract=None):
         if (value is not None and not normalized_user) or contract.get(path) != wanted: return False
     # Disabled is an allowed state of this same owned task, never a new identity.
     if (text(actual, 'Settings/Enabled') or contract.get('Settings/Enabled')) not in ('true', 'false'): return False
-    if find(actual, 'Settings/RestartOnFailure') is not None: return False
+    actual_settings = find(actual, 'Settings')
+    if actual_settings is None: return False
+    restarts = actual_settings.findall('{'+NS+'}RestartOnFailure')
+    if revision == 1:
+        if restarts: return False
+    elif (len(restarts) != 1 or len(restarts[0]) != 2
+          or text(actual, 'Settings/RestartOnFailure/Interval') != RESTART_INTERVAL
+          or text(actual, 'Settings/RestartOnFailure/Count') != RESTART_COUNT): return False
     if find(actual, 'Principals/Principal/GroupId') is not None: return False
     if find(actual, 'Triggers/LogonTrigger/Repetition') is not None: return False
     if find(actual, 'Triggers/LogonTrigger/StartBoundary') is not None: return False
     if find(actual, 'Triggers/LogonTrigger/EndBoundary') is not None: return False
+    if revision == 3:
+        repeat = find(actual, 'Triggers/TimeTrigger/Repetition')
+        if repeat is None: return False
+        children = [item.tag for item in repeat]
+        permitted = {'{'+NS+'}Interval', '{'+NS+'}StopAtDurationEnd'}
+        # Windows omits false StopAtDurationEnd; the typed-property check
+        # above remains mandatory. Do not accept Duration or duplicate fields.
+        if len(children) != len(set(children)) or not set(children) <= permitted: return False
+        if find(actual, 'Triggers/TimeTrigger/EndBoundary') is not None: return False
     return True
 
 
@@ -109,17 +143,32 @@ def invoke(root, mode='Inspect', payload=None):
     require(type(value.get('present')) is bool and isinstance(value.get('user_sid'), str),
             'DAILY_LOGON_TASK_UNCONFIRMED')
     value['matches'] = value['present'] and matches(root, value['user_sid'], value.get('task_xml'), value.get('contract'))
+    value['legacy_revision'] = next((revision for revision in (2, 1) if value['present']
+        and matches(root, value['user_sid'], value.get('task_xml'), value.get('contract'), revision=revision)), None)
+    value['legacy_matches'] = value['legacy_revision'] is not None
+    value['owned'] = value['matches'] or value['legacy_matches']
     return value
 
 
 def change(root, mode):
+    require(mode in ('Install', 'Upgrade', 'Disable', 'Run'), 'DAILY_LOGON_TASK_MODE_INVALID')
     before = invoke(root)
-    require(not before['present'] or before['matches'], 'DAILY_LOGON_TASK_CONFLICT')
-    if before['present'] and ((mode == 'Install' and before['enabled']) or (mode == 'Disable' and not before['enabled'])):
+    require(not before['present'] or before.get('owned', before['matches']), 'DAILY_LOGON_TASK_CONFLICT')
+    if mode in ('Upgrade', 'Run'):
+        require(before['present'], 'DAILY_LOGON_TASK_MISSING')
+    if mode == 'Run':
+        require(before['matches'], 'DAILY_LOGON_TASK_UPGRADE_REQUIRED')
+        require(before['enabled'], 'DAILY_LOGON_TASK_DISABLED')
+    if before['present'] and ((mode == 'Install' and before['matches'] and before['enabled'])
+                             or (mode == 'Upgrade' and before['matches'])
+                             or (mode == 'Disable' and not before['enabled'])):
         return before
     payload = {'expected_xml':before.get('task_xml')}
-    if mode == 'Install': payload['xml'] = definition(root, before['user_sid'])
-    result = invoke(root, mode, payload)
-    require(result['present'] and result['matches'], 'DAILY_LOGON_TASK_UNCONFIRMED')
-    require(result['enabled'] is (mode != 'Disable'), 'DAILY_LOGON_TASK_UNCONFIRMED')
+    enabled = before['enabled'] if mode == 'Upgrade' else mode != 'Disable'
+    if mode in ('Install', 'Upgrade'):
+        payload['xml'] = definition(root, before['user_sid'], enabled=enabled)
+    result = invoke(root, 'Install' if mode == 'Upgrade' else mode, payload)
+    require(result['present'] and (result.get('owned', result['matches']) if mode == 'Disable' else result['matches']),
+            'DAILY_LOGON_TASK_UNCONFIRMED')
+    require(result['enabled'] is enabled, 'DAILY_LOGON_TASK_UNCONFIRMED')
     return result

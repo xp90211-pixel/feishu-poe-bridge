@@ -1305,6 +1305,52 @@ test('initial popover binding cannot change between apply and readback',async()=
   assert.equal(f.openClicks(),1);assert.equal(f.clicks(),0);
 });
 
+test('prebind empty proof handles a rejected question without rewriting or sending it',async()=>{
+  const f=fixture(),j=job({question:'Windows line\r\nsecond line'});
+  assert.equal((await f.adapter.inspect(j)).code,'DAILY_PAGE_JOB_INVALID');
+  const before=f.doc.toString();
+  for(let sample=0;sample<2;sample++)assert.deepEqual(await f.adapter.verifyUnbound(j),
+    {ok:true,code:'DAILY_PREBIND_EMPTY_VERIFIED',empty:true,read_only:true});
+  assert.equal(f.doc.toString(),before);assert.equal(j.question,'Windows line\r\nsecond line');
+  assert.equal(f.clicks(),0);assert.equal(f.openClicks(),0);
+  assert.equal((await f.adapter.inspect(job())).ok,true);
+});
+
+test('prebind verification refuses draft files changed history or a prepared adapter without clearing content',async()=>{
+  for(const mode of ['text','file','mirror','prepared','other-task','intervention']){
+    const f=fixture(),j=job();
+    if(mode==='text')f.input.value='keep this draft';
+    if(mode==='file')f.fileInput.files=[new File(['preserve'],'other.bin')];
+    if(mode==='mirror')f.input.closest('[class]').setAttribute('data-replicated-value','keep mirror');
+    if(mode==='prepared')await prepare(f,j);
+    if(mode==='other-task')await f.adapter.inspect(job({task_id:'other'}));
+    if(mode==='intervention'){
+      await f.adapter.inspect(j);
+      const event=new f.win.Event('input',{bubbles:true});Object.defineProperty(event,'isTrusted',{value:true});
+      f.input.dispatchEvent(event);
+    }
+    const before=f.doc.toString(),files=f.fileInput.files;
+    assert.equal((await f.adapter.verifyUnbound(j)).ok,false,mode);
+    assert.equal(f.doc.toString(),before,mode);assert.deepEqual(f.fileInput.files,files,mode);
+    assert.equal(f.clicks(),0,mode);
+  }
+});
+
+test('installed prebind verification releases only a still-inspected exact owner and never arms a rejected job',async()=>{
+  const f=fixture(),j=job(),context={document:f.doc,window:f.win,location:f.location,structuredClone,File,Blob,TextEncoder,TextDecoder};
+  runInNewContext(readFileSync(bundleFile,'utf8'),context);
+  const api=context.__feishuPoeDailyPageV3;
+  assert.equal((await api.call('init',{job:j})).ok,true);
+  assert.equal((await api.call('prebind_empty',{job:job({task_id:'different'})})).ok,false);
+  for(let sample=0;sample<2;sample++)assert.equal((await api.call('prebind_empty',{job:j})).empty,true);
+  assert.equal((await api.call('fill',{task_id:j.task_id})).code,'DAILY_PAGE_TASK_CHANGED');
+  const rejected=job({question:'rejected\r\nquestion'});
+  assert.equal((await api.call('init',{job:rejected})).code,'DAILY_PAGE_JOB_INVALID');
+  assert.equal((await api.call('prebind_empty',{job:rejected})).read_only,true);
+  assert.equal((await api.call('submit',{task_id:j.task_id})).code,'DAILY_PAGE_TASK_CHANGED');
+  assert.equal(f.clicks(),0);assert.equal(f.input.value,'');
+});
+
 test('installed content never claims a rejected draft or treats a past task ID as cleanup proof', async () => {
   const f=fixture(), j=job();
   const context={document:f.doc,window:f.win,location:f.location,structuredClone,File,Blob,TextEncoder,TextDecoder};

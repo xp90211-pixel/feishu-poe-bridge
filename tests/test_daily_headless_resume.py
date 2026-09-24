@@ -1,0 +1,244 @@
+"""Real-store lifecycle tests; no actual browser or business submissions."""
+from contextlib import closing
+import json
+import os
+import unittest
+from unittest.mock import patch
+
+import test_daily_headless as fixture
+from bridge.daily_browser_wake import DailyBrowserWake
+from bridge.daily_config import DailyConfig
+from bridge.daily_headless import read_health, save_health
+from bridge.daily_headless_lifecycle import HeadlessLifecycle
+from bridge.daily_headless_resume import KEY, read, request
+from bridge.daily_startup import settings, write_json, read_json, pause, disable
+from bridge.domain import BridgeError
+from bridge.lock import ProcessLock
+
+
+class ResumeTests(unittest.TestCase):
+    def setUp(self):
+        self.f = fixture.LifecycleTests()
+        self.f.setUp()
+        self.addCleanup(self.f.doCleanups)
+        self.root, self.store, self.config = self.f.f.root, self.f.f.store, self.f.config
+        self.runner = self.f.runner
+        write_json(self.f.f.config_path, self.config)
+        self.runner.tick(self.config)
+        self.old = read_json(self.runner.path)
+        context = {'binding_id': self.config['binding_id'], 'launch_id': self.old['launch_id'], 'browser_pid': 100}
+        with self.store.transaction() as c:
+            save_health(c, {**context, 'state': 'STOP_REQUESTED', 'shutdown_safe': True})
+            self.put(c, 'daily_headless_stop', context)
+            self.put(c, 'daily_native', {'state': 'CLOSED'})
+            self.put(c, 'daily_gateway', {**read(c, 'daily_gateway'), 'process_id': os.getpid()})
+        for name, value in [('owned_processes', self.f.owned), ('validate_metadata', self.f.validate)]:
+            p = patch('bridge.headless_chrome.' + name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def put(self, c, key, value):
+        c.execute('INSERT OR REPLACE INTO runtime_health VALUES(?,?)', (key, json.dumps(value)))
+
+    def saved(self):
+        with closing(self.store.connect()) as c:
+            return read(c, KEY)
+
+    def wake(self):
+        value = DailyBrowserWake(self.store, self.f.f.f.catalog, DailyConfig('app', 'tenant', 'a' * 32),
+                                 clock=lambda: self.f.now)
+        value.headless = self.runner
+        return value
+
+    def test_plain_stop_stays_paused_and_queued_work_cannot_resume_it(self):
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_PAUSED')
+        self.f.f.f.start(text='new work cannot lift a stop')
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_PAUSED')
+        self.assertEqual(self.f.launch.call_count, 1)
+        self.assertEqual(read_json(self.runner.path), self.old)
+
+    def test_lost_request_ack_is_idempotent_and_sdk_wake_launches_only_once(self):
+        with closing(self.store.connect()) as c:
+            before = read_health(c)
+        first = request(self.root)
+        self.assertEqual(request(self.root), first)
+        self.assertEqual(self.f.launch.call_count, 1)
+        with closing(self.store.connect()) as c:
+            self.assertEqual(read_health(c), before)
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM review_audit WHERE object_type=?', (KEY,)).fetchone()[0], 1)
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_START_REQUESTED')
+        self.assertEqual(self.saved()['state'], 'CONSUMED')
+        self.assertEqual(self.saved()['owner_pid'], os.getpid())
+        new = read_json(self.runner.path)
+        self.assertEqual(new['previous']['launch_id'], self.old['launch_id'])
+        self.assertNotEqual(new['launch_id'], self.old['launch_id'])
+        self.f.owned.return_value = {200}
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_WAITING')
+        self.assertEqual(self.f.launch.call_count, 2)
+
+    def test_failed_or_unknown_launch_and_gateway_restart_do_not_retry(self):
+        request(self.root)
+        self.f.launch.side_effect = OSError('start result unknown')
+        self.assertEqual(self.wake().tick(), 'DAILY_BROWSER_WAKE_UNAVAILABLE')
+        self.assertEqual(self.saved()['state'], 'CONSUMED')
+        self.assertEqual(read_json(self.runner.path)['state'], 'INTENT_RECORDED')
+        self.runner = HeadlessLifecycle(self.root, self.store, clock=lambda: self.f.now,
+            owned=self.f.owned, validate=self.f.validate, launch=self.f.launch,
+            birth=self.runner.birth, identity=self.runner.identity)
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_START_UNCONFIRMED')
+        self.assertEqual(self.f.launch.call_count, 2)
+        with self.assertRaisesRegex(BridgeError, 'RESUME_INSTANCE_CHANGED'):
+            request(self.root)
+
+    def test_crash_after_consumption_before_intent_cannot_rearm_old_launch(self):
+        request(self.root)
+        with patch.object(self.runner, '_start', side_effect=OSError('crash before launch intent')):
+            self.assertEqual(self.wake().tick(), 'DAILY_BROWSER_WAKE_UNAVAILABLE')
+        self.assertEqual(self.saved()['state'], 'CONSUMED')
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_PAUSED')
+        with self.assertRaisesRegex(BridgeError, 'ALREADY_CONSUMED'):
+            request(self.root)
+        self.assertEqual(self.f.launch.call_count, 1)
+
+    def test_stop_cancels_pending_request_even_after_later_background_unpauses(self):
+        request(self.root)
+        pause(self.root)
+        self.assertEqual(self.saved()['state'], 'CANCELLED')
+        pause(self.root, False)
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_PAUSED')
+        self.assertEqual(self.f.launch.call_count, 1)
+        # Only a fresh explicit request can resume the still-normal old instance.
+        old = self.saved()['request_id']
+        self.assertNotEqual(request(self.root)['request_id'], old)
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_START_REQUESTED')
+
+    def test_disable_cancels_pending_request_without_disabling_another_task(self):
+        request(self.root)
+        with patch('bridge.daily_startup.login_command', return_value=['pythonw', 'owned']), \
+                patch('bridge.daily_startup._registry_value', return_value=None), \
+                patch('bridge.daily_logon_task.invoke', return_value={'present': True, 'owned': True, 'matches': True, 'enabled': False}), \
+                patch('bridge.daily_logon_task.change') as change:
+            disable(self.root)
+        change.assert_called_once_with(self.root.resolve(), 'Disable')
+        self.assertEqual(self.saved()['state'], 'CANCELLED')
+        self.assertFalse(settings(self.root)['enabled'])
+        self.assertEqual(self.wake().tick(), 'DAILY_BROWSER_WAKE_DISABLED')
+        self.assertEqual(self.f.launch.call_count, 1)
+
+    def test_stop_config_lock_and_consumption_are_mutually_exclusive(self):
+        request(self.root)
+        with ProcessLock(self.root / '.local/daily-startup-config.lock'):
+            self.assertEqual(self.wake().tick(), 'DAILY_BROWSER_WAKE_BUSY')
+        self.assertEqual(self.saved()['state'], 'PREPARED')
+        pause(self.root)
+        self.assertEqual(self.wake().tick(), 'DAILY_BROWSER_WAKE_DISABLED')
+        self.assertEqual(self.f.launch.call_count, 1)
+
+    def test_stop_cannot_interleave_after_consumption_before_start_intent(self):
+        request(self.root)
+        original = self.runner._start
+        def start(config, mode, launch):
+            with self.assertRaisesRegex(BridgeError, 'GATEWAY_ALREADY_RUNNING'):
+                pause(self.root)
+            return original(config, mode, launch)
+        with patch.object(self.runner, '_start', side_effect=start):
+            self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_START_REQUESTED')
+        pause(self.root)
+        self.assertTrue(settings(self.root)['paused'])
+        self.assertEqual(self.wake().tick(), 'DAILY_BROWSER_WAKE_DISABLED')
+        self.assertEqual(self.f.launch.call_count, 2)
+
+    def test_request_rejects_live_children_dirty_executor_and_non_normal_exit(self):
+        self.f.owned.return_value = {101}
+        with self.assertRaisesRegex(BridgeError, 'PROFILE_BUSY'): request(self.root)
+        self.f.owned.return_value = set()
+        self.f.validate.side_effect = BridgeError('DAILY_HEADLESS_NORMAL_EXIT_REQUIRED')
+        with self.assertRaisesRegex(BridgeError, 'NORMAL_EXIT_REQUIRED'): request(self.root)
+        self.f.validate.side_effect = None
+        with self.store.transaction() as c: c.execute('UPDATE daily_executor SET clean=0')
+        with self.assertRaisesRegex(BridgeError, 'RESUME_BUSY'): request(self.root)
+        self.assertFalse(self.saved())
+        self.assertEqual(self.f.launch.call_count, 1)
+
+    def test_changed_launch_config_or_stop_proof_cannot_consume(self):
+        request(self.root)
+        for field, value in [('launch_id', 'c' * 32), ('process_birth', 'different'), ('state', 'INTENT_RECORDED')]:
+            write_json(self.runner.path, {**self.old, field: value})
+            self.assertIn('INSTANCE_CHANGED', self.wake().tick())
+        write_json(self.runner.path, self.old)
+        write_json(self.f.f.config_path, {**self.config, 'extension_id': 'c' * 32})
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_RESUME_INSTANCE_CHANGED')
+        write_json(self.f.f.config_path, self.config)
+        with self.store.transaction() as c: save_health(c, {**read_health(c), 'shutdown_safe': False})
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_RESUME_INSTANCE_CHANGED')
+        self.assertEqual(self.saved()['state'], 'PREPARED')
+        self.assertEqual(self.f.launch.call_count, 1)
+
+    def test_consumer_rechecks_normal_idle_and_actual_gateway_process(self):
+        request(self.root)
+        self.f.owned.return_value = {999}
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_PROFILE_BUSY')
+        self.f.owned.return_value = set()
+        self.f.validate.side_effect = BridgeError('DAILY_HEADLESS_NORMAL_EXIT_REQUIRED')
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_NORMAL_EXIT_REQUIRED')
+        self.f.validate.side_effect = None
+        with self.store.transaction() as c: c.execute('UPDATE daily_executor SET clean=0')
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_RESUME_BUSY')
+        with self.store.transaction() as c:
+            c.execute('UPDATE daily_executor SET clean=1')
+            self.put(c, 'daily_gateway', {**read(c, 'daily_gateway'), 'process_id': os.getpid() + 100000})
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_RESUME_GATEWAY_OWNER_REQUIRED')
+        self.assertEqual(self.saved()['state'], 'PREPARED')
+        self.assertEqual(self.f.launch.call_count, 1)
+
+    def test_preexisting_unsubmitted_queue_survives_explicit_resume(self):
+        self.f.f.f.start(text='already queued original question')
+        with closing(self.store.connect()) as c:
+            before = [tuple(r) for r in c.execute('SELECT * FROM tasks')]
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_PAUSED')
+        request(self.root)
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_START_REQUESTED')
+        with closing(self.store.connect()) as c:
+            self.assertEqual([tuple(r) for r in c.execute('SELECT * FROM tasks')], before)
+
+    def test_new_queue_and_browser_dependent_outbox_after_prepare_do_not_deadlock(self):
+        request(self.root)
+        self.f.f.f.start(text='arrived after explicit resume request')
+        with self.store.transaction() as c:
+            # A waiting generated-file delivery depends on the browser; only a
+            # genuinely SENDING transfer would block the lifecycle transition.
+            c.execute("UPDATE outbox SET state='WAITING_FILE' WHERE rowid=(SELECT MAX(rowid) FROM outbox)")
+            c.execute("UPDATE outbox SET state='PENDING' WHERE rowid=(SELECT MIN(rowid) FROM outbox)")
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_START_REQUESTED')
+        with closing(self.store.connect()) as c:
+            self.assertEqual(c.execute('SELECT state FROM tasks').fetchone()[0], 'QUEUED')
+            self.assertIsNotNone(c.execute("SELECT 1 FROM outbox WHERE state='WAITING_FILE'").fetchone())
+
+    def test_active_delivery_and_queued_submission_intent_are_not_reinterpreted(self):
+        self.f.f.f.start(text='original queued question')
+        with self.store.transaction() as c:
+            c.execute("UPDATE outbox SET state='SENDING' WHERE rowid=(SELECT MAX(rowid) FROM outbox)")
+        with self.assertRaisesRegex(BridgeError, 'RESUME_BUSY'): request(self.root)
+        with self.store.transaction() as c:
+            c.execute("UPDATE outbox SET state='UNKNOWN' WHERE state='SENDING'")
+            c.execute("UPDATE daily_jobs SET phase='INTENT'")
+        with self.assertRaisesRegex(BridgeError, 'RESUME_BUSY'): request(self.root)
+        with closing(self.store.connect()) as c:
+            self.assertIsNotNone(c.execute("SELECT 1 FROM outbox WHERE state='UNKNOWN'").fetchone())
+            self.assertEqual(c.execute('SELECT phase FROM daily_jobs').fetchone()[0], 'INTENT')
+        self.assertFalse(self.saved())
+
+    def test_missing_audit_native_connection_and_extension_stop_cannot_resume(self):
+        request(self.root)
+        with self.store.transaction() as c: c.execute('DELETE FROM review_audit WHERE object_type=?', (KEY,))
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_RESUME_AUDIT_REQUIRED')
+        with self.store.transaction() as c: self.put(c, 'daily_native', {'state': 'CONNECTED'})
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_RESUME_NATIVE_CONNECTED')
+        with self.store.transaction() as c: self.put(c, 'daily_browser_preference', {'enabled': False})
+        self.assertEqual(self.wake().tick(), 'DAILY_BROWSER_PAUSED_IN_EXTENSION')
+        self.assertEqual(self.saved()['state'], 'PREPARED')
+        self.assertEqual(self.f.launch.call_count, 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

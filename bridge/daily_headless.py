@@ -123,6 +123,8 @@ class HeadlessGate:
         return {'login_ready': False, 'shutdown_safe': bool(manual and safe)}
 
     def claim(self, c, store, *, allow_video, allow_video_references):
+        from .daily_extension_maintenance import admit
+        admit(c)
         require(not stop_requested(c,self.config,self.context),'DAILY_HEADLESS_STOP_REQUESTED')
         require(self.ready_at is not None and 0 <= self.clock() - self.ready_at < PROOF_SECONDS,
                 'DAILY_HEADLESS_LOGIN_PROOF_REQUIRED')

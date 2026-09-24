@@ -11,6 +11,7 @@ MESSAGE = re.compile(r'message-[1-9][0-9]{0,23}')
 TOKEN = re.compile(r'[0-9a-f]{32}')
 DOCUMENT = re.compile(r'[a-zA-Z0-9-]{1,80}')
 CODE = re.compile(r'[A-Z][A-Z0-9_]{0,95}')
+PREBIND_CAPABILITY = 'daily-prebind-cleanup-v1'
 
 
 def matches(pattern, value):
@@ -34,6 +35,45 @@ def answer_parts(text, limit=12000):
 class DailyExecution:
     def __init__(self, store, *, clock=time.time):
         self.store, self.clock = store, clock
+
+    def unbound(self, c, task_id):
+        executor = c.execute('SELECT * FROM daily_executor WHERE id=1').fetchone()
+        job = c.execute('SELECT t.*,j.phase,j.session_id,j.batch_id,j.document_id,j.tab_id,'
+                        'j.submission_id,j.question_id,j.answer_id FROM tasks t JOIN daily_jobs j ON j.task_id=t.id WHERE t.id=?',
+                        (task_id,)).fetchone()
+        if (not executor or executor['clean'] or executor['task_id'] != task_id
+                or executor['document_id'] is not None or type(executor['tab_id']) is not int
+                or not job or job['state'] not in ('FAILED', 'QUEUED') or job['phase'] != job['state']
+                or any(job[key] is not None for key in ('document_id','tab_id','submission_id','question_id','answer_id'))
+                or job['state'] == 'QUEUED' and (job['lease'] is not None or job['lease_until'] is not None)):
+            return None
+        return dict(job)
+
+    def release_unbound(self, task_id, tab_id, document_id, url, proof):
+        require(matches(DOCUMENT, document_id) and type(tab_id) is int and 0 < tab_id < 2147483648
+                and type(proof) is dict and set(proof)=={'code','empty','read_only'}
+                and proof['code']=='DAILY_PREBIND_EMPTY_VERIFIED' and proof['empty'] is True and proof['read_only'] is True,
+                'DAILY_PREBIND_PROOF_INVALID')
+        with self.store.transaction() as c:
+            job = self.unbound(c, task_id)
+            require(job is not None, 'DAILY_PREBIND_STATE_CHANGED')
+            executor = c.execute('SELECT tab_id FROM daily_executor WHERE id=1').fetchone()
+            require(executor['tab_id'] == tab_id, 'DAILY_PREBIND_TAB_CHANGED')
+            topic = self.store.topic(c, job['session_id'], job['scope'])
+            target = topic['poe_url'] or json.loads(job['snapshot'])['model']['url']
+            require(url in (target, 'https://poe.com/'), 'DAILY_PREBIND_URL_CHANGED')
+            # A recovered pre-intent claim is retired, never silently submitted
+            # again after its failed preparation. Existing failures stay intact.
+            if job['state'] == 'QUEUED':
+                c.execute("UPDATE tasks SET state='FAILED',finished=? WHERE id=?", (self.clock(),task_id))
+                c.execute("UPDATE daily_jobs SET phase='FAILED',error_code='DAILY_PREBIND_INTERRUPTED' WHERE task_id=?", (task_id,))
+                c.execute("UPDATE daily_batches SET state='FAILED' WHERE id=?", (job['batch_id'],))
+                self.store.emit_daily(c, 'execution-failed:'+task_id, topic,
+                    '本题准备阶段中断，未提交；已核对原页面为空，不会自动重试。\nDAILY_PREBIND_INTERRUPTED', purpose='execution_error')
+            c.execute('INSERT OR REPLACE INTO runtime_health VALUES(?,?)', ('daily_prebind_release:'+task_id,
+                encoded({'at':self.clock(), 'task_id':task_id,'tab_id':tab_id,'document_id':document_id,
+                         'url':url,'previous_state':job['state'],'proof':proof})))
+            c.execute('UPDATE daily_executor SET clean=1,code=NULL WHERE id=1')
 
     def bound(self, c, task_id, lease, phases, *, live=True):
         row = c.execute('SELECT t.*,j.session_id,j.batch_id,j.phase,j.document_id,j.tab_id,j.parameters_readback,'

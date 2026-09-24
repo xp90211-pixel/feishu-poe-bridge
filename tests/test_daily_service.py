@@ -139,6 +139,39 @@ class DailyServiceTests(unittest.TestCase):
         self.assertEqual([x['user_id'] for x in snapshots],['alice','bob'])
         self.assertEqual([x['reply_chat_id'] for x in snapshots],['chat-alice','chat-bob'])
 
+    def test_windows_question_newlines_are_canonical_for_first_question_and_followup(self):
+        topic=self.start(text='甲\r\n乙\r丙\n丁\t😀')
+        self.assertEqual(json.loads(self.row('SELECT snapshot FROM tasks')['snapshot'])['question'],'甲\n乙\n丙\n丁\t😀')
+        result=self.message('一\r\n二\r三',thread_id=topic['thread_id'])
+        self.assertEqual(json.loads(self.store.task(result['task_id'])['snapshot'])['question'],'一\n二\n三')
+
+    def test_unsupported_controls_reject_whole_message_and_preserve_existing_draft(self):
+        self.message('retained');self.message(message_type='file',content=json.dumps({'file_key':'fkey','file_name':'data.any'}))
+        for control in ('\x00','\x01','\x08','\x0b','\x0c','\x1b','\x1f'):
+            result=self.message(control+'/new')
+            self.assertEqual(result['code'],'QUESTION_CONTROL_UNSUPPORTED')
+            self.assertEqual(self.row('SELECT question FROM daily_batches')['question'],'retained')
+            self.assertEqual(self.row('SELECT count(*) n FROM daily_files')['n'],1)
+        self.assertIsNone(self.row('SELECT * FROM tasks'))
+        self.assertEqual(self.row('SELECT count(*) n FROM daily_sessions')['n'],1)
+
+    def test_question_unicode_limit_counts_codepoints_after_newline_normalization(self):
+        from bridge.daily_question import normalize_question
+        text='😀'*19998+'\r\n甲'
+        self.assertEqual(len(normalize_question(text)),20000)
+        with self.assertRaisesRegex(BridgeError,'QUESTION_TOO_LONG'):normalize_question(text+'乙')
+
+    def test_queue_revalidates_older_draft_without_altering_files(self):
+        topic=self.start()
+        with self.store.transaction() as c:
+            batch=self.store.batch(c,topic,'synthetic-old-draft')
+            batch['question']='old\r\nquestion';c.execute('UPDATE daily_batches SET question=? WHERE id=?',(batch['question'],batch['id']))
+            tid=self.store.queue(c,topic,batch)
+        self.assertEqual(json.loads(self.store.task(tid)['snapshot'])['question'],'old\nquestion')
+        with self.store.transaction() as c:
+            batch=self.store.batch(c,topic,'synthetic-invalid-draft');batch['question']='old\x01question'
+            with self.assertRaisesRegex(BridgeError,'QUESTION_CONTROL_UNSUPPORTED'):self.store.queue(c,topic,batch)
+
     def test_no_latest_topic_fallback_after_start(self):
         original = self.start()
         result = self.message('main chat new draft')

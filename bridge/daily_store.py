@@ -284,6 +284,11 @@ class DailyStore(Store):
     def queue(self, c, topic, batch):
         require(topic['state'] == 'ACTIVE' and topic['thread_id'] and topic['root_id'], 'TOPIC_NOT_STARTED')
         require(batch['state'] == 'OPEN' and batch['question'].strip(), 'QUESTION_REQUIRED')
+        from .daily_question import normalize_question
+        question=normalize_question(batch['question'])
+        if question!=batch['question']:
+            batch={**batch,'question':question}
+            c.execute('UPDATE daily_batches SET question=? WHERE id=?',(question,batch['id']))
         require(not has_bot_route(batch['question']), 'POE_BOT_MENTION_UNSUPPORTED')
         files = c.execute("SELECT * FROM daily_files WHERE batch_id=? AND state!='REMOVED' ORDER BY rowid",
                           (batch['id'],)).fetchall()
@@ -323,7 +328,7 @@ class DailyStore(Store):
                 return None
         if c.execute("SELECT 1 FROM tasks WHERE state='RUNNING'").fetchone():
             return None
-        return c.execute("SELECT t.* FROM tasks t JOIN daily_jobs j ON j.task_id=t.id "
+        rows=c.execute("SELECT t.*,j.session_id AS daily_topic_id FROM tasks t JOIN daily_jobs j ON j.task_id=t.id "
                 "JOIN daily_sessions s ON s.id=j.session_id WHERE t.state='QUEUED' AND s.state='ACTIVE' "
                 "AND NOT EXISTS(SELECT 1 FROM daily_jobs earlier JOIN tasks et ON et.id=earlier.task_id "
                 "WHERE earlier.session_id=j.session_id AND (et.state IN ('RUNNING','NEEDS_REVIEW') "
@@ -336,7 +341,14 @@ class DailyStore(Store):
                 "AND (? OR json_extract(t.snapshot,'$.model.id')!='Gemini-Omni-1.1-Flash' "
                 "OR (json_extract(t.snapshot,'$.model.profile')!='omni-video-v2' "
                 "AND json_array_length(t.snapshot,'$.files')=0)) "
-                'ORDER BY t.rowid LIMIT 1', (int(allow_new_models), int(allow_images), int(allow_video), int(allow_video_references))).fetchone()
+                'ORDER BY t.rowid', (int(allow_new_models), int(allow_images), int(allow_video), int(allow_video_references)))
+        from .daily_delivery import topic_text_delivered
+        checked={}
+        for row in rows:
+            sid=row['daily_topic_id']
+            if sid not in checked:checked[sid]=topic_text_delivered(c,sid)
+            if checked[sid]:return row
+        return None
 
     def claim(self, seconds=300, validator=None, *, allow_video=True, allow_video_references=True, allow_new_models=True, allow_images=True):
         require(type(seconds) is int and 30 <= seconds <= 7200, 'DAILY_LEASE_INVALID')
@@ -374,6 +386,28 @@ class DailyStore(Store):
             result['reply_in_thread'] = bool(result['reply_in_thread'])
             return result
 
+    def abandon_start(self,c,topic):
+        require(topic['state']=='STARTING' and topic['poe_url'] is None
+                and not c.execute('SELECT 1 FROM daily_jobs WHERE session_id=?',(topic['id'],)).fetchone(),
+                'DAILY_START_ALREADY_COMPLETED')
+        pending=c.execute('SELECT session_id FROM daily_pending_drafts WHERE scope=?',(topic['scope'],)).fetchone()
+        require(pending and pending['session_id']==topic['id'],'DAILY_START_PENDING_CHANGED')
+        rows=c.execute("SELECT o.id,o.state,o.error_code FROM outbox o JOIN daily_outbox d ON d.id=o.id "
+                       "WHERE d.session_id=? AND d.purpose='start_topic' AND o.scope=?",(topic['id'],topic['scope'])).fetchall()
+        require(len(rows)==1 and rows[0]['state'] in ('PENDING','SENDING','UNKNOWN','FAILED'), 'DAILY_START_RECEIPT_CHANGED')
+        require(not c.execute("SELECT 1 FROM daily_files f JOIN daily_batches b ON b.id=f.batch_id "
+                              "WHERE b.session_id=? AND f.state='DOWNLOADING'",(topic['id'],)).fetchone(), 'FILE_DOWNLOAD_IN_PROGRESS')
+        before=dict(rows[0])
+        if before['state']=='PENDING':
+            # Transactionally cancel only a message never claimed by transport.
+            c.execute("UPDATE outbox SET state='CANCELLED',error_code='DAILY_START_CANCELLED_BEFORE_SEND' WHERE id=?",(before['id'],))
+        c.execute("UPDATE daily_sessions SET state='START_CANCELLED',revision=revision+1 WHERE id=?",(topic['id'],))
+        # Retained drafts are deliberately outside automatic terminal cleanup.
+        c.execute("UPDATE daily_batches SET state='RETAINED' WHERE session_id=? AND state='OPEN'",(topic['id'],))
+        c.execute('DELETE FROM daily_pending_drafts WHERE scope=? AND session_id=?',(topic['scope'],topic['id']))
+        c.execute('INSERT INTO review_audit(object_type,object_id,previous_state,decision,created) VALUES(?,?,?,?,?)',
+                  ('topic_start',topic['id'],encoded(before),'abandon-without-retry',time.time()))
+
     def delivered_receipt(self, item, receipt, *, on_started=None,on_card=None,on_notice=None):
         if item['purpose'] == 'start_topic':
             require(callable(on_started), 'DAILY_START_RECEIPT_HANDLER_REQUIRED')
@@ -388,16 +422,23 @@ class DailyStore(Store):
             topic = self.topic(c, item['session_id'], row['scope'])
             require(item['thread_id'] is None or item['thread_id'] == receipt.thread_id, 'FEISHU_REPLY_THREAD_MISMATCH')
             if item['purpose'] == 'start_topic':
-                require(topic['state'] == 'STARTING' and receipt.thread_id and receipt.root_id,
+                require(topic['state'] in ('STARTING','START_CANCELLED') and receipt.thread_id and receipt.root_id,
                         'FEISHU_PRIVATE_THREAD_UNAVAILABLE')
                 require(receipt.root_id == topic['root_id'] == item['reply_to'], 'FEISHU_REPLY_ROOT_MISMATCH')
-                c.execute("UPDATE daily_sessions SET state='ACTIVE',thread_id=?,root_id=? WHERE id=?",
-                          (receipt.thread_id, receipt.root_id, topic['id']))
-                c.execute('DELETE FROM daily_pending_drafts WHERE session_id=?', (topic['id'],))
-                topic = self.topic(c, topic['id'], topic['scope'])
-                # Root/thread binding, first-question queueing and the delivery
-                # receipt commit together. Restart cannot lose the saved draft.
-                on_started(c, topic)
+                if topic['state']=='START_CANCELLED':
+                    # An in-flight notice may succeed after explicit abandonment.
+                    # Record its real route, without activating or moving a draft.
+                    c.execute('UPDATE daily_sessions SET thread_id=? WHERE id=?',(receipt.thread_id,topic['id']))
+                    c.execute('INSERT INTO review_audit(object_type,object_id,previous_state,decision,created) VALUES(?,?,?,?,?)',
+                              ('topic_start',topic['id'],'START_CANCELLED','late-receipt-no-queue',time.time()))
+                    topic=self.topic(c,topic['id'],topic['scope'])
+                else:
+                    c.execute("UPDATE daily_sessions SET state='ACTIVE',thread_id=?,root_id=? WHERE id=?",
+                              (receipt.thread_id, receipt.root_id, topic['id']))
+                    c.execute('DELETE FROM daily_pending_drafts WHERE session_id=?', (topic['id'],))
+                    topic = self.topic(c, topic['id'], topic['scope'])
+                    # Binding, first-question queue and receipt commit together.
+                    on_started(c, topic)
             c.execute("UPDATE outbox SET state='SENT',error_code=NULL WHERE id=?", (item['id'],))
             c.execute('UPDATE daily_outbox SET platform_message_id=? WHERE id=?', (receipt.message_id, item['id']))
             if item['msg_type']=='file' and item['purpose']=='answer' or item['purpose']=='video_link':

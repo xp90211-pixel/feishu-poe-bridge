@@ -1,4 +1,4 @@
-"""Logon identity, no hidden limits/retries, and bootstrap failure visibility."""
+"""Owned scheduler lifetime, bounded restarts, and bootstrap failure visibility."""
 import importlib.util
 import json
 from pathlib import Path
@@ -66,6 +66,65 @@ class LogonTaskTests(unittest.TestCase):
         self.assertTrue(matches(self.root,self.sid,xml,contract))
         self.assertFalse(matches(self.root,self.sid,xml,{**contract,'Settings/RunOnlyIfIdle':'true'}))
         self.assertFalse(matches(self.root,self.sid,xml,{**contract,'Triggers/LogonTrigger/UserId':'S-1-5-21-999'}))
+
+    def test_only_exact_legacy_task_can_upgrade_without_reenabling_disabled_task(self):
+        legacy = definition(self.root, self.sid, revision=1, enabled=False)
+        self.assertFalse(matches(self.root, self.sid, legacy))
+        self.assertTrue(matches(self.root, self.sid, legacy, revision=1))
+        before = {'present': True, 'matches': False, 'owned': True, 'legacy_matches': True,
+                  'enabled': False, 'user_sid': self.sid, 'task_xml': legacy}
+        after = {**before, 'matches': True}
+        with patch('bridge.daily_logon_task.invoke', side_effect=[before, after]) as invoke:
+            self.assertEqual(change(self.root, 'Upgrade'), after)
+        self.assertEqual(invoke.call_args.args[1], 'Install')
+        payload = invoke.call_args.args[2]
+        self.assertEqual(payload['expected_xml'], legacy)
+        self.assertTrue(matches(self.root, self.sid, payload['xml']))
+        self.assertIn('<Enabled>false</Enabled>', payload['xml'])
+
+    def test_legacy_enabled_task_is_not_mistaken_for_already_upgraded(self):
+        before = {'present': True, 'matches': False, 'owned': True, 'enabled': True,
+                  'user_sid': self.sid, 'task_xml': definition(self.root, self.sid, revision=1)}
+        with patch('bridge.daily_logon_task.invoke', side_effect=[before, {**before, 'matches': True}]) as invoke:
+            change(self.root, 'Install')
+        self.assertEqual(invoke.call_count, 2)
+        with patch('bridge.daily_logon_task.invoke', return_value=before) as invoke:
+            with self.assertRaisesRegex(BridgeError, 'DAILY_LOGON_TASK_UPGRADE_REQUIRED'):
+                change(self.root, 'Run')
+        self.assertEqual(invoke.call_count, 1)
+
+    def test_restart_policy_requires_both_exact_bounded_fields(self):
+        for old, new in (('<Count>3</Count>', '<Count>255</Count>'),
+                         ('<Interval>PT1M</Interval>', '<Interval>PT1S</Interval>'),
+                         ('<Count>3</Count>', ''),
+                         ('<Count>3</Count>', '<Count>3</Count><Count>3</Count>')):
+            with self.subTest(new=new):
+                self.assertFalse(matches(self.root, self.sid, self.xml.replace(old, new)))
+        legacy = definition(self.root, self.sid, revision=1)
+        self.assertFalse(matches(self.root, self.sid, legacy.replace('--scheduled', '--manual'), revision=1))
+
+    def test_periodic_recovery_is_the_same_owned_task_and_v2_is_exactly_migratable(self):
+        tree = ET.fromstring(self.xml)
+        triggers = tree.find('{'+NS+'}Triggers')
+        self.assertEqual([node.tag.split('}')[-1] for node in triggers], ['LogonTrigger', 'TimeTrigger'])
+        recovery = triggers[1]
+        self.assertEqual(recovery.find('{'+NS+'}Repetition/{'+NS+'}Interval').text, 'PT1M')
+        self.assertIsNone(recovery.find('{'+NS+'}Repetition/{'+NS+'}Duration'))
+        for old, new in (('<Interval>PT1M</Interval>', '<Interval>PT1S</Interval>'),
+                         ('<StopAtDurationEnd>false</StopAtDurationEnd>', '<StopAtDurationEnd>true</StopAtDurationEnd>'),
+                         ('2026-01-01T00:00:00', '2026-01-02T00:00:00')):
+            self.assertFalse(matches(self.root, self.sid, self.xml.replace(old, new)))
+        v2 = definition(self.root, self.sid, revision=2)
+        self.assertTrue(matches(self.root, self.sid, v2, revision=2))
+        self.assertFalse(matches(self.root, self.sid, v2))
+
+    def test_repetition_default_omitted_by_windows_still_requires_typed_false(self):
+        xml = self.xml.replace('<StopAtDurationEnd>false</StopAtDurationEnd>', '')
+        key = 'Triggers/TimeTrigger/Repetition/StopAtDurationEnd'
+        self.assertFalse(matches(self.root, self.sid, xml))
+        self.assertTrue(matches(self.root, self.sid, xml, {key: 'false'}))
+        self.assertFalse(matches(self.root, self.sid, xml, {key: 'true'}))
+        self.assertFalse(matches(self.root, self.sid, xml.replace('</Repetition>', '<Duration>PT1H</Duration></Repetition>'), {key: 'false'}))
 
     def test_helper_gets_structured_input_without_shell_or_execution_policy_change(self):
         helper=self.root/'scripts/daily-logon-task.ps1';helper.parent.mkdir();helper.write_text('# fixture')

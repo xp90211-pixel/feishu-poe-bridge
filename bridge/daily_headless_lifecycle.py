@@ -67,7 +67,8 @@ class HeadlessLifecycle:
             if browser.get('binding_id') == config['binding_id'] and browser.get('state') == 'REVIEW_REQUIRED':
                 return 'DAILY_HEADLESS_REVIEW_REQUIRED'
             if browser.get('binding_id') == config['binding_id'] and browser.get('state') == 'STOP_REQUESTED':
-                return 'DAILY_HEADLESS_PAUSED'
+                from .daily_headless_resume import resume
+                return resume(self, config, launch)
             if health['extension_state'] == 'CONNECTED' and browser.get('state') != 'EXIT_REQUESTED':
                 return 'DAILY_HEADLESS_CONNECTED'
             if self.last_scan is not None and 0 <= self.clock() - self.last_scan < 5:

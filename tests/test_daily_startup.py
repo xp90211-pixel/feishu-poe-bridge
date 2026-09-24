@@ -256,7 +256,7 @@ class LoginLauncherTests(StartupFixture):
         now, starts = [2000], []
         def popen(root, args):
             starts.append(now[0])
-            write_json(root / '.local/daily-launcher-worker.json', {'code': 'ATTACHMENT_SDK_START_FAILED', 'retry': True})
+            write_json(root / '.local/daily-launcher-worker.json', {'code': 'ATTACHMENT_SDK_START_FAILED', 'retry': True, 'worker_id': args[1]})
             return Mock(poll=lambda: 2)
         def wait(seconds):
             now[0] += seconds
@@ -270,7 +270,7 @@ class LoginLauncherTests(StartupFixture):
         starts = []
         def popen(root, args):
             starts.append(args)
-            write_json(root / '.local/daily-launcher-worker.json', {'code': 'DAILY_SERVICE_CLOSED', 'retry': False})
+            write_json(root / '.local/daily-launcher-worker.json', {'code': 'DAILY_SERVICE_CLOSED', 'retry': False, 'worker_id': args[1]})
             return Mock(poll=lambda: 0)
         supervise(self.root, wait=lambda _: None, popen=popen)
         self.assertEqual(len(starts), 1)
@@ -278,10 +278,407 @@ class LoginLauncherTests(StartupFixture):
     def test_worker_preserves_runtime_failure_instead_of_reporting_normal_close(self):
         from bridge.daily_startup import worker
         path = self.root / '.local/result.json'
-        with patch('bridge.daily_entry.run_daily', return_value={'state': 'FAILED', 'code': 'ATTACHMENT_SDK_RUNTIME_FAILED'}), \
+        with patch('bridge.daily_entry.run_daily', return_value={'state': 'FAILED', 'code': 'ATTACHMENT_SDK_RUNTIME_FAILED'}) as run, \
              patch('bridge.daily_credentials.read_secret', return_value='synthetic'):
-            worker(self.root, path)
-        self.assertEqual(read_json(path), {'code': 'ATTACHMENT_SDK_RUNTIME_FAILED', 'retry': False})
+            worker(self.root, path, worker_id='a'*32)
+        self.assertEqual(read_json(path), {'code': 'ATTACHMENT_SDK_RUNTIME_FAILED', 'retry': True, 'worker_id': 'a'*32})
+        run.assert_called_once_with(self.root, 'synthetic', worker_id='a'*32)
+
+    def test_scheduler_restarts_only_supervisor_crashes_not_deliberate_stops(self):
+        from bridge.daily_startup import login_main
+        for outcome, expected in (('DAILY_AUTOSTART_PAUSED', 0), ('DAILY_SERVICE_CLOSED', 0),
+                                  ('DAILY_WORKER_RESTART_EXHAUSTED', 0),
+                                  (BridgeError('GATEWAY_ALREADY_RUNNING'), 0), (RuntimeError('synthetic crash'), 2)):
+            fake_sys = types.SimpleNamespace()
+            with patch('bridge.daily_startup.sys', fake_sys), \
+                 patch('bridge.daily_startup.supervise', side_effect=outcome if isinstance(outcome, Exception) else None,
+                       return_value=outcome):
+                self.assertEqual(login_main(self.root, ['--scheduled']), expected)
+            fake_sys.stdin.close()
+
+    def test_killed_worker_empty_or_previous_result_restarts_with_backoff(self):
+        for stale in (None, {'worker_id': 'previous', 'code': 'DAILY_SERVICE_CLOSED', 'retry': False}):
+            with self.subTest(stale=stale):
+                pause(self.root, False)
+                write_json(self.root / '.local/daily-launcher-state.json', {})
+                now, starts = [2000], []
+                def popen(root, args):
+                    starts.append((now[0], args[1]))
+                    if len(starts) == 1 and stale is not None:
+                        write_json(root / '.local/daily-launcher-worker.json', stale)
+                    elif len(starts) == 2:
+                        write_json(root / '.local/daily-launcher-worker.json',
+                                   {'worker_id': args[1], 'code': 'DAILY_SERVICE_CLOSED', 'retry': False})
+                    return Mock(poll=lambda: 9 if len(starts) == 1 else 0)
+                with patch('bridge.daily_startup.time.monotonic', side_effect=lambda: now[0]):
+                    self.assertEqual(supervise(self.root, wait=lambda delay: now.__setitem__(0, now[0]+delay), popen=popen),
+                                     'DAILY_SERVICE_CLOSED')
+                self.assertEqual([x[0] for x in starts], [2000, 2032])
+                self.assertNotEqual(starts[0][1], starts[1][1])
+
+    def test_worker_crash_loop_is_bounded_and_does_not_touch_business_records(self):
+        self.f.start()
+        before = self.dump()
+        starts, now = [], [2000]
+        def popen(root, args):
+            starts.append(now[0])
+            return Mock(poll=lambda: 9)
+        with patch('bridge.daily_startup.time.monotonic', side_effect=lambda: now[0]):
+            code = supervise(self.root, wait=lambda delay: now.__setitem__(0, now[0]+delay), popen=popen)
+        self.assertEqual(code, 'DAILY_WORKER_RESTART_EXHAUSTED')
+        self.assertEqual(len(starts), 6)
+        self.assertEqual([b-a for a,b in zip(starts, starts[1:])], [32, 62, 122, 242, 302])
+        self.assertEqual(before, self.dump())
+
+    def test_disable_during_crash_backoff_prevents_new_worker_even_for_manual(self):
+        starts, now = [], [2000]
+        def popen(root, args):
+            starts.append(now[0])
+            return Mock(poll=lambda: 9)
+        def wait(delay):
+            now[0] += delay
+            if now[0] >= 2010:
+                write_json(self.config_path, {**settings(self.root), 'enabled': False})
+        with patch('bridge.daily_startup.time.monotonic', side_effect=lambda: now[0]):
+            self.assertEqual(supervise(self.root, manual=True, wait=wait, popen=popen), 'DAILY_AUTOSTART_PAUSED')
+        self.assertEqual(starts, [2000])
+
+    def test_scheduler_replacement_waits_for_existing_gateway_lock_without_mutation(self):
+        self.f.start()
+        before = self.dump()
+        process = Mock()
+        with ProcessLock(self.root / '.local/gateway.lock'):
+            supervise(self.root, wait=lambda _: pause(self.root), popen=process)
+        process.assert_not_called()
+        self.assertEqual(before, self.dump())
+
+    def test_background_task_upgrade_failure_keeps_pause_and_does_not_spawn(self):
+        pause(self.root)
+        with patch('bridge.daily_logon_task.change', side_effect=BridgeError('DAILY_LOGON_TASK_ACCESS_DENIED')), \
+             patch('bridge.daily_startup.spawn') as spawn:
+            with self.assertRaisesRegex(BridgeError, 'DAILY_LOGON_TASK_ACCESS_DENIED'):
+                start_background(self.root)
+        self.assertTrue(settings(self.root)['paused'])
+        spawn.assert_not_called()
+
+    def test_background_run_failure_restores_pause_without_direct_process_fallback(self):
+        pause(self.root)
+        with patch('bridge.daily_logon_task.change', side_effect=[{'enabled': True}, BridgeError('DAILY_LOGON_TASK_UNAVAILABLE')]) as change, \
+             patch('bridge.daily_startup.spawn') as spawn:
+            with self.assertRaisesRegex(BridgeError, 'DAILY_LOGON_TASK_UNAVAILABLE'):
+                start_background(self.root)
+        self.assertEqual([call.args[1] for call in change.call_args_list], ['Upgrade', 'Run'])
+        self.assertTrue(settings(self.root)['paused'])
+        spawn.assert_not_called()
+
+    def test_background_run_ack_and_unowned_fresh_gateway_are_not_ready(self):
+        self.health(connected=True, at=time.time())
+        now = [2000]
+        with patch('bridge.daily_logon_task.change', return_value={'enabled': True}), \
+             patch('bridge.daily_startup.time.monotonic', side_effect=lambda: now[0]), \
+             patch('bridge.daily_startup.time.sleep', side_effect=lambda delay: now.__setitem__(0, now[0]+delay)), \
+             patch('bridge.daily_startup.status', return_value={}), patch('bridge.daily_startup.spawn') as spawn:
+            result = start_background(self.root)
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['code'], 'DAILY_SERVICE_START_PENDING')
+        spawn.assert_not_called()
+
+    def scheduled_ready(self):
+        self.health(connected=True, at=time.time())
+        with self.store.transaction() as c:
+            value = json.loads(c.execute("SELECT value FROM runtime_health WHERE key='daily_gateway'").fetchone()[0])
+            value.update(process_id=125, launcher_worker_id='owned-worker')
+            c.execute("UPDATE runtime_health SET value=? WHERE key='daily_gateway'", (json.dumps(value),))
+        write_json(self.root / '.local/daily-launcher-state.json',
+                   {'contract': 3, 'pid': 123, 'worker_pid': 124, 'gateway_pid': 125,
+                    'worker_id': 'owned-worker', 'gateway_run_id': 'run',
+                    'at': time.time(), 'code': 'DAILY_LISTENER_ONLINE'})
+        write_json(self.root / '.local/daily-login-entry.json', {'mode': 'scheduled', 'pid': 123})
+
+    def test_background_ready_requires_scheduler_state_and_current_launcher_heartbeat(self):
+        self.scheduled_ready()
+        with patch('bridge.daily_logon_task.change', return_value={'enabled': True}) as change, \
+             patch('bridge.daily_logon_task.invoke', return_value={'matches': True, 'enabled': True, 'state': 4}), \
+             patch('bridge.daily_startup.spawn') as spawn, ProcessLock(self.root / '.local/daily-launcher.lock'):
+            result = start_background(self.root)
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['startup_owner'], 'WINDOWS_TASK_SCHEDULER')
+        self.assertEqual([call.args[1] for call in change.call_args_list], ['Upgrade', 'Run'])
+        spawn.assert_not_called()
+
+    def test_background_transient_snapshot_contention_observes_same_start(self):
+        for filename in ('daily-launcher-state.json', 'daily-login-entry.json'):
+            with self.subTest(filename=filename):
+                self.scheduled_ready()
+                reads = []
+                def observe(path, *args):
+                    if Path(path).name == filename:
+                        reads.append(path)
+                        if len(reads) < 3:
+                            raise PermissionError('synthetic file contention')
+                    return read_json(path, *args)
+                with patch('bridge.daily_startup.read_json', side_effect=observe), \
+                     patch('bridge.daily_startup.time.sleep') as sleep, \
+                     patch('bridge.daily_logon_task.change', return_value={'enabled': True}) as change, \
+                     patch('bridge.daily_logon_task.invoke', return_value={'matches': True, 'enabled': True, 'state': 4}), \
+                     patch('bridge.daily_startup.spawn') as spawn, ProcessLock(self.root / '.local/daily-launcher.lock'):
+                    result = start_background(self.root)
+                self.assertTrue(result['ok'])
+                self.assertEqual(result['startup_owner'], 'WINDOWS_TASK_SCHEDULER')
+                self.assertEqual(len(reads), 3)
+                self.assertEqual([call.args for call in sleep.call_args_list], [(.1,), (.1,)])
+                self.assertEqual([call.args[1] for call in change.call_args_list], ['Upgrade', 'Run'])
+                spawn.assert_not_called()
+
+    def test_background_unreadable_snapshot_does_not_repeat_or_undo_start(self):
+        for filename in ('daily-launcher-state.json', 'daily-login-entry.json'):
+            with self.subTest(filename=filename):
+                self.scheduled_ready()
+                pause(self.root)
+                saved = read_json(self.root / '.local/daily-launcher-state.json')
+                reads = []
+                def observe(path, *args):
+                    if Path(path).name == filename:
+                        reads.append(path)
+                        raise PermissionError('synthetic inaccessible file')
+                    return read_json(path, *args)
+                with patch('bridge.daily_startup.read_json', side_effect=observe), \
+                     patch('bridge.daily_startup.time.sleep') as sleep, \
+                     patch('bridge.daily_logon_task.change', return_value={'enabled': True}) as change, \
+                     patch('bridge.daily_startup.spawn') as spawn, ProcessLock(self.root / '.local/daily-launcher.lock'):
+                    with self.assertRaisesRegex(BridgeError, 'DAILY_STARTUP_OBSERVATION_UNAVAILABLE'):
+                        start_background(self.root)
+                self.assertEqual(len(reads), 3)
+                self.assertEqual(sleep.call_count, 2)
+                self.assertEqual([call.args[1] for call in change.call_args_list], ['Upgrade', 'Run'])
+                self.assertFalse(settings(self.root)['paused'])
+                self.assertEqual(read_json(self.root / '.local/daily-launcher-state.json'), saved)
+                spawn.assert_not_called()
+
+    def test_background_invalid_snapshot_remains_invalid_without_read_retry(self):
+        self.scheduled_ready()
+        (self.root / '.local/daily-launcher-state.json').write_text('{', encoding='utf-8')
+        with patch('bridge.daily_startup.time.sleep') as sleep, \
+             patch('bridge.daily_logon_task.change', return_value={'enabled': True}) as change, \
+             patch('bridge.daily_startup.spawn') as spawn, ProcessLock(self.root / '.local/daily-launcher.lock'):
+            with self.assertRaisesRegex(BridgeError, 'DAILY_STARTUP_FILE_INVALID'):
+                start_background(self.root)
+        self.assertEqual([call.args[1] for call in change.call_args_list], ['Upgrade', 'Run'])
+        sleep.assert_not_called()
+        spawn.assert_not_called()
+
+    def test_configuration_read_failure_is_not_retried_or_started(self):
+        pause(self.root)
+        saved = self.config_path.read_bytes()
+        with patch('bridge.daily_startup.read_json', side_effect=PermissionError('synthetic config denial')) as read, \
+             patch('bridge.daily_startup.time.sleep') as sleep, \
+             patch('bridge.daily_logon_task.change') as change:
+            with self.assertRaises(PermissionError):
+                start_background(self.root)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(self.config_path.read_bytes(), saved)
+        sleep.assert_not_called()
+        change.assert_not_called()
+
+    def test_status_snapshot_retries_are_read_only_and_exhaustion_is_explicit(self):
+        from bridge.daily_startup import status
+        for filename in ('daily-launcher-state.json', 'daily-login-entry.json'):
+            for permanent in (False, True):
+                with self.subTest(filename=filename, permanent=permanent):
+                    self.scheduled_ready()
+                    saved = self.config_path.read_bytes()
+                    reads = []
+                    def observe(path, *args):
+                        if Path(path).name == filename:
+                            reads.append(path)
+                            if permanent or len(reads) < 3:
+                                raise PermissionError('synthetic snapshot denial')
+                        return read_json(path, *args)
+                    with patch('bridge.daily_startup.read_json', side_effect=observe), \
+                         patch('bridge.daily_startup.time.sleep') as sleep, \
+                         patch('bridge.daily_startup.login_command', return_value=['synthetic']), \
+                         patch('bridge.daily_startup._registry_value', return_value=None), \
+                         patch('bridge.daily_logon_task.invoke', return_value={'present': True, 'matches': True, 'enabled': True}), \
+                         patch('bridge.daily_logon_task.change') as change, patch('bridge.daily_startup.spawn') as spawn:
+                        if permanent:
+                            with self.assertRaisesRegex(BridgeError, 'DAILY_STARTUP_OBSERVATION_UNAVAILABLE'):
+                                status(self.root)
+                        else:
+                            result = status(self.root)
+                            self.assertEqual(result['launcher_code'], 'DAILY_LISTENER_ONLINE')
+                            self.assertEqual(result['bootstrap'], {'mode': 'scheduled', 'pid': 123})
+                    self.assertEqual(len(reads), 3)
+                    self.assertEqual(sleep.call_count, 2)
+                    self.assertEqual(self.config_path.read_bytes(), saved)
+                    change.assert_not_called()
+                    spawn.assert_not_called()
+
+    def test_snapshot_missing_and_unrelated_io_errors_keep_their_meaning(self):
+        from bridge.daily_startup import _read_startup_observation
+        path = self.root / '.local/daily-login-entry.json'
+        self.assertEqual(_read_startup_observation(path), {})
+        with patch('bridge.daily_startup.read_json', side_effect=OSError('synthetic io failure')) as read, \
+             patch('bridge.daily_startup.time.sleep') as sleep:
+            with self.assertRaisesRegex(OSError, 'synthetic io failure'):
+                _read_startup_observation(path)
+        self.assertEqual(read.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_scheduler_supervisor_cannot_claim_an_existing_manual_gateway(self):
+        self.health(connected=True, at=time.time())
+        observed = []
+        def wait(_):
+            observed.append(read_json(self.root / '.local/daily-launcher-state.json'))
+            pause(self.root)
+        process = Mock()
+        supervise(self.root, wait=wait, popen=process)
+        process.assert_not_called()
+        self.assertEqual(observed[0]['code'], 'DAILY_GATEWAY_OWNED_WAITING')
+        self.assertIsNone(observed[0]['worker_pid'])
+        self.assertIsNone(observed[0]['gateway_run_id'])
+
+    def test_dead_child_with_fresh_old_heartbeat_is_never_reported_online(self):
+        observed = []
+        def popen(root, args):
+            self.health(connected=True, at=time.time())
+            with self.store.transaction() as c:
+                value = json.loads(c.execute("SELECT value FROM runtime_health WHERE key='daily_gateway'").fetchone()[0])
+                value.update(process_id=125, launcher_worker_id=args[1])
+                c.execute("UPDATE runtime_health SET value=? WHERE key='daily_gateway'", (json.dumps(value),))
+            return Mock(pid=124, poll=lambda: 9)
+        def wait(_):
+            observed.append(read_json(self.root / '.local/daily-launcher-state.json'))
+            if len(observed) == 2: pause(self.root)
+        supervise(self.root, wait=wait, popen=popen)
+        self.assertEqual(observed[-1]['code'], 'DAILY_GATEWAY_OWNED_WAITING')
+        self.assertIsNone(observed[-1]['gateway_run_id'])
+
+    def test_periodic_trigger_preserves_normal_close_and_exhausted_worker_budget(self):
+        for code in ('DAILY_SERVICE_CLOSED', 'DAILY_WORKER_RESTART_EXHAUSTED', 'FEISHU_APP_SECRET_MISSING'):
+            saved = {'code': code, 'at': 2000, 'supervisor_restart_attempt': 2}
+            write_json(self.root / '.local/daily-launcher-state.json', saved)
+            spawn = Mock()
+            self.assertEqual(supervise(self.root, popen=spawn), code)
+            spawn.assert_not_called()
+            self.assertEqual(read_json(self.root / '.local/daily-launcher-state.json'), saved)
+
+    def test_supervisor_crashes_have_persistent_backoff_and_a_finite_budget(self):
+        class SimulatedCrash(Exception): pass
+        now, starts = [2000], []
+        def popen(root, args):
+            starts.append(now[0])
+            return Mock(pid=123, poll=lambda: None)
+        def wait(delay):
+            state = read_json(self.root / '.local/daily-launcher-state.json')
+            if state['code'] == 'DAILY_LISTENER_STARTING': raise SimulatedCrash()
+            now[0] += delay
+        with patch('bridge.daily_startup.time.time', side_effect=lambda: now[0]), \
+             patch('bridge.daily_startup.time.monotonic', side_effect=lambda: now[0]):
+            for _ in range(4):
+                with self.assertRaises(SimulatedCrash): supervise(self.root, wait=wait, popen=popen)
+            self.assertEqual(supervise(self.root, wait=wait, popen=popen), 'DAILY_SUPERVISOR_RESTART_EXHAUSTED')
+            self.assertEqual(supervise(self.root, wait=wait, popen=popen), 'DAILY_SUPERVISOR_RESTART_EXHAUSTED')
+        self.assertEqual(starts, [2000, 2030, 2090, 2210])
+        self.assertEqual(read_json(self.root / '.local/daily-launcher-state.json')['supervisor_restart_attempt'], 3)
+
+    def test_stop_during_supervisor_backoff_preserves_stop_and_count(self):
+        write_json(self.root / '.local/daily-launcher-state.json',
+                   {'at': 2000, 'code': 'DAILY_LISTENER_ONLINE', 'supervisor_restart_attempt': 1})
+        process = Mock()
+        with patch('bridge.daily_startup.time.time', return_value=2001):
+            self.assertEqual(supervise(self.root, wait=lambda _: pause(self.root), popen=process), 'DAILY_AUTOSTART_PAUSED')
+        process.assert_not_called()
+        self.assertEqual(read_json(self.root / '.local/daily-launcher-state.json')['supervisor_restart_attempt'], 2)
+        supervise(self.root, popen=process)
+        process.assert_not_called()
+
+    def test_explicit_background_alone_resets_terminal_launcher_after_task_validation(self):
+        saved = {'code': 'DAILY_SUPERVISOR_RESTART_EXHAUSTED', 'at': 2000, 'supervisor_restart_attempt': 3}
+        write_json(self.root / '.local/daily-launcher-state.json', saved)
+        def change(root, mode):
+            if mode == 'Upgrade':
+                self.assertEqual(read_json(root / '.local/daily-launcher-state.json'), saved)
+                return {'enabled': True}
+            self.assertEqual(read_json(root / '.local/daily-launcher-state.json')['code'], 'DAILY_MANUAL_START_REQUESTED')
+            raise BridgeError('DAILY_LOGON_TASK_ACCESS_DENIED')
+        with patch('bridge.daily_logon_task.change', side_effect=change):
+            with self.assertRaisesRegex(BridgeError, 'DAILY_LOGON_TASK_ACCESS_DENIED'): start_background(self.root)
+        self.assertEqual(read_json(self.root / '.local/daily-launcher-state.json'), saved)
+
+    def orphan_worker(self, **changes):
+        identity = {'run_id': 'b'*32, 'process_id': 123, 'launcher_worker_id': 'c'*32}
+        value = {'mode': 'daily', 'state': 'RUNNING', 'connected': True,
+                 'heartbeat': time.time(), **identity, **changes}
+        with self.store.transaction() as c:
+            c.execute("INSERT OR REPLACE INTO runtime_health VALUES('daily_gateway',?)", (json.dumps(value),))
+        write_json(self.root / '.local/daily-launcher-state.json', {
+            'contract': 3, 'code': 'DAILY_GATEWAY_OWNED_WAITING', 'at': time.time(),
+            'observed_worker': identity, 'supervisor_restart_attempt': 2})
+        return identity
+
+    def test_paused_or_disabled_replacement_waits_for_own_busy_orphan_then_stops_it(self):
+        for flags in ({'paused': True}, {'enabled': False}):
+            with self.subTest(flags=flags):
+                self.f.start(user='alice' if flags.get('paused') else 'bob')
+                with self.store.transaction() as c:
+                    c.execute("UPDATE tasks SET state='RUNNING' WHERE state='QUEUED'")
+                    c.execute("DELETE FROM runtime_health WHERE key='daily_stop'")
+                identity = self.orphan_worker()
+                write_json(self.config_path, {**self.config, **flags})
+                stages, process = [], Mock()
+                def wait(_):
+                    stages.append(read_json(self.root / '.local/daily-launcher-state.json')['code'])
+                    with self.store.transaction() as c:
+                        stop = c.execute("SELECT value FROM runtime_health WHERE key='daily_stop'").fetchone()
+                        if len(stages) == 1:
+                            self.assertIsNone(stop)
+                            c.execute("UPDATE tasks SET state='FAILED' WHERE state='RUNNING'")
+                        else:
+                            self.assertEqual(json.loads(stop[0]), {'run_id': identity['run_id'], 'requested': True})
+                            c.execute("UPDATE runtime_health SET value=? WHERE key='daily_gateway'",
+                                      (json.dumps({'state': 'CLOSED', **identity}),))
+                self.assertEqual(supervise(self.root, wait=wait, popen=process), 'DAILY_AUTOSTART_PAUSED')
+                self.assertEqual(stages, ['DAILY_STOP_WAITING_FOR_IDLE']*2)
+                self.assertEqual(read_json(self.root / '.local/daily-launcher-state.json')['supervisor_restart_attempt'], 2)
+                process.assert_not_called()
+
+    def test_paused_replacement_does_not_stop_a_different_worker_or_run(self):
+        for changes in ({'run_id': 'd'*32}, {'process_id': 456}, {'launcher_worker_id': 'e'*32}):
+            self.orphan_worker(**changes)
+            pause(self.root)
+            before = self.dump()
+            process = Mock()
+            self.assertEqual(supervise(self.root, popen=process), 'DAILY_AUTOSTART_PAUSED')
+            process.assert_not_called()
+            self.assertEqual(self.dump(), before)
+
+    def test_stale_orphan_keeps_pending_stop_only_while_gateway_lock_is_held(self):
+        identity = self.orphan_worker(heartbeat=1)
+        pause(self.root)
+        process = Mock()
+        with ProcessLock(self.root / '.local/gateway.lock'):
+            def wait(_):
+                self.assertEqual(read_json(self.root / '.local/daily-launcher-state.json')['code'], 'DAILY_STOP_WAITING_FOR_IDLE')
+                with self.store.transaction() as c:
+                    self.assertIsNone(c.execute("SELECT 1 FROM runtime_health WHERE key='daily_stop'").fetchone())
+                    c.execute("UPDATE runtime_health SET value=? WHERE key='daily_gateway'",
+                              (json.dumps({'state': 'CLOSED', **identity}),))
+            self.assertEqual(supervise(self.root, wait=wait, popen=process), 'DAILY_AUTOSTART_PAUSED')
+        self.orphan_worker(heartbeat=1)
+        self.assertEqual(supervise(self.root, popen=process), 'DAILY_AUTOSTART_PAUSED')
+        process.assert_not_called()
+
+    def test_explicit_start_retains_verified_orphan_without_resetting_business_state(self):
+        from bridge.daily_startup import manual_start_record, known_worker
+        identity = self.orphan_worker()
+        before = self.dump()
+        previous, request = manual_start_record(self.root)
+        state = read_json(self.root / '.local/daily-launcher-state.json')
+        self.assertEqual(state['request_id'], request)
+        self.assertEqual(known_worker(state), identity)
+        self.assertEqual(previous['supervisor_restart_attempt'], 2)
+        self.assertNotIn('supervisor_restart_attempt', state)
+        self.assertEqual(before, self.dump())
 
     def test_fixed_windows_argv_and_redacted_pythonw_stream(self):
         for file in (self.root / '.venv/Scripts/pythonw.exe', self.root / 'scripts/daily-login.py'):

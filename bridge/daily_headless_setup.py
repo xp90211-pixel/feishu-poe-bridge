@@ -62,8 +62,8 @@ def stage(root):
     plan={'v':1,'state':'STAGING','version':VERSION,'config':desired,'extension_backup':str(backup),
           'at':time.time(),'production_changed':False}
     write_json(plan_path,plan)
-    names=['daily-client.mjs','daily-controller.mjs','daily-window.mjs','daily-idle-home.mjs','daily-page.mjs','daily-result-check.mjs','daily-image.mjs','daily-image-client.mjs',
-           'daily-login-page.mjs','daily-login-check.mjs','daily-headless-windows.mjs','daily-headless-worker.mjs',
+    names=['daily-client.mjs','daily-controller.mjs','daily-window.mjs','daily-idle-home.mjs','daily-page.mjs','daily-result-check.mjs','daily-image.mjs','daily-image-client.mjs','daily-wait-close.mjs',
+           'daily-login-page.mjs','daily-login-check.mjs','daily-headless-windows.mjs','daily-headless-worker.mjs','daily-extension-maintenance.mjs',
            'daily-headless-popup.html','daily-headless-popup.mjs']
     for name in names:shutil.copyfile(root/'extension'/name,lab/'extension'/name)
     spec=importlib.util.spec_from_file_location('headless_daily_build',root/'scripts/build-attachment-page.py')
@@ -128,7 +128,7 @@ def revise(root):
         write_json(backup/'daily-headless-launch.json',launch)
         write_json(plan_path,{**plan,'state':'REVISING','revision_backup':str(backup)})
         # Only source assets are replaced, never browser Profile or login data.
-        for name in ('daily-headless-worker.mjs','daily-page.mjs'):
+        for name in ('daily-headless-worker.mjs','daily-client.mjs','daily-page.mjs','daily-extension-maintenance.mjs'):
             shutil.copyfile(root/'extension'/name,lab/'extension'/name)
         manifest=read_json(lab/'extension/manifest.json')
         manifest.update(version=VERSION,version_name=VERSION+' 专用无头日常候选')
@@ -224,11 +224,15 @@ def quiesce(root):
 def main():
     import argparse
     parser=argparse.ArgumentParser()
-    parser.add_argument('mode',choices=['stage','revise','activate','quiesce','rollback'])
+    parser.add_argument('mode',choices=['stage','revise','activate','quiesce','resume','rollback'])
     args=parser.parse_args()
     root=Path(__file__).resolve().parent.parent
     try:
-        value=stage(root) if args.mode=='stage' else revise(root) if args.mode=='revise' else quiesce(root) if args.mode=='quiesce' else cutover(root,rollback=args.mode=='rollback')
+        if args.mode == 'resume':
+            from .daily_headless_resume import request
+            value = request(root)
+        else:
+            value=stage(root) if args.mode=='stage' else revise(root) if args.mode=='revise' else quiesce(root) if args.mode=='quiesce' else cutover(root,rollback=args.mode=='rollback')
         print(json.dumps(value,ensure_ascii=True))
         return 0
     except Exception as error:

@@ -15,6 +15,7 @@ class AnswerWaitTests(unittest.TestCase):
         self.now=time.time();self.host=self.f.host
         self.host.clock=lambda:self.now;self.host.execution.clock=lambda:self.now
         self.host.wait_capability=waiting.CAPABILITY
+        self.host.close_capability=waiting.CLOSE_CAPABILITY
         self.topic=self.f.claim();self.f.prepared()
         self.permit=self.f.call('intent',**self.f.bound)['permit']
         self.task=self.f.job['task_id']
@@ -55,6 +56,87 @@ class AnswerWaitTests(unittest.TestCase):
     def saved(self):
         return json.loads(self.f.f.row('SELECT value FROM runtime_health WHERE key=?',(waiting.PREFIX+self.task,))['value'])
 
+    def close_pages(self):
+        for role,document in [('reader',self.saved()['reader']),('original',{
+                'tab_id':17,'window_id':18,'document_id':self.f.bound['document_id']})]:
+            for stage in ('PREPARED','REQUESTED','CLOSED'):
+                self.call('wait_close',task_id=self.task,role=role,stage=stage,document=document,binding=self.binding)
+
+    def receipts_sent(self):
+        with self.f.f.store.transaction() as c:
+            for i,mid in enumerate(self.saved()['outbox_ids']):
+                c.execute("UPDATE outbox SET state='SENT' WHERE id=?",(mid,))
+                c.execute('UPDATE daily_outbox SET platform_message_id=? WHERE id=?',('platform-'+str(i),mid))
+
+    def reconnect(self):
+        self.host.close();self.f.f.store.recover_execution();self.now+=3601
+        self.host=DailyNativeHost(self.f.root,'chrome-extension://'+'a'*32+'/',clock=lambda:self.now)
+        self.addCleanup(self.host.close);self.f.host=self.host;self.f.session=None
+        return self.call('hello',wait_capability=waiting.CAPABILITY,close_capability=waiting.CLOSE_CAPABILITY)
+
+    def test_text_delivery_and_each_close_boundary_survive_reconnect_without_new_answer(self):
+        reader=self.reader()
+        self.call('wait_complete',task_id=self.task,reader=reader,proof={'binding':self.binding,'answer':'only saved answer'})
+        saved=self.saved()
+        self.assertEqual(self.reconnect()['dirty']['result_wait']['outbox_ids'],saved['outbox_ids'])
+        self.assertEqual(self.call('wait_delivery',task_id=self.task)['delivery_state'],'PENDING')
+        self.receipts_sent()
+        original={'tab_id':17,'window_id':18,'document_id':self.f.bound['document_id']}
+        for role,document in [('reader',reader),('original',original)]:
+            for stage in ('PREPARED','REQUESTED','CLOSED'):
+                self.call('wait_close',task_id=self.task,role=role,stage=stage,document=document,binding=self.binding)
+                resumed=self.reconnect()['dirty']['result_wait']
+                self.assertEqual(resumed['closing'][role]['phase'],stage)
+                for key in ('original','proof','outbox_ids','binding'):self.assertEqual(resumed[key],saved[key])
+                if stage=='REQUESTED':
+                    ack=self.call('wait_close',task_id=self.task,role=role,stage=stage,document=document,binding=self.binding)
+                    self.assertEqual(ack['closing'][role]['request_count'],2)
+        self.call('wait_release',task_id=self.task)
+        self.assertIsNone(self.reconnect()['dirty'])
+        self.assertEqual(self.f.f.row("SELECT count(*) n FROM daily_outbox WHERE purpose='answer'")['n'],1)
+        self.assertEqual(self.f.f.row('SELECT clean FROM daily_executor')['clean'],1)
+
+    def test_close_refuses_pending_unknown_wrong_document_binding_and_out_of_order_steps(self):
+        reader=self.reader()
+        self.call('wait_complete',task_id=self.task,reader=reader,proof={'binding':self.binding,'answer':'only saved answer'})
+        fields={'task_id':self.task,'role':'reader','stage':'PREPARED','document':reader,'binding':self.binding}
+        with self.assertRaisesRegex(BridgeError,'DELIVERY_UNCONFIRMED'):self.call('wait_close',**fields)
+        self.receipts_sent()
+        for change in ({'stage':'CLOSED'},{'stage':'REQUESTED'}, {'document':{**reader,'window_id':888}},
+                {'binding':{**self.binding,'answer_id':'message-999'}},
+                {'role':'original','document':{'tab_id':17,'window_id':18,'document_id':self.f.bound['document_id']}},
+                {'task_id':'a'*32}):
+            with self.assertRaises(BridgeError):self.call('wait_close',**(fields|change))
+        with self.assertRaisesRegex(BridgeError,'CLOSE_UNCONFIRMED'):self.call('wait_release',task_id=self.task)
+        self.host.close_capability=None
+        for action,args in [('wait_close',fields),('wait_release',{'task_id':self.task})]:
+            with self.assertRaisesRegex(BridgeError,'CLOSE_CAPABILITY_UNSUPPORTED'):self.call(action,**args)
+        self.host.close_capability=waiting.CLOSE_CAPABILITY
+        mid=self.saved()['outbox_ids'][0]
+        with self.f.f.store.transaction() as c:c.execute("UPDATE outbox SET state='UNKNOWN' WHERE id=?",(mid,))
+        with self.assertRaisesRegex(BridgeError,'DELIVERY_UNCONFIRMED'):self.call('wait_close',**fields)
+        self.assertEqual(self.f.f.row('SELECT clean FROM daily_executor')['clean'],0)
+
+    def test_sent_without_platform_receipt_cannot_resume_close_or_release(self):
+        reader=self.reader()
+        self.call('wait_complete',task_id=self.task,reader=reader,proof={'binding':self.binding,'answer':'only saved answer'})
+        mid=self.saved()['outbox_ids'][0]
+        with self.f.f.store.transaction() as c:c.execute("UPDATE outbox SET state='SENT' WHERE id=?",(mid,))
+        with self.f.f.store.connect() as c:self.assertFalse(waiting.resumable(c,self.task))
+        with self.assertRaisesRegex(BridgeError,'DELIVERY_UNCONFIRMED'):self.call('wait_delivery',task_id=self.task)
+
+    def test_video_file_delivery_reconnect_never_restarts_transfer_and_releases_after_receipt(self):
+        reader=self.reader();proof={'binding':self.binding,'video':{'mime':'video/mp4','width':640,'height':360,'duration':3.0}}
+        transfer=self.call('wait_video_begin',task_id=self.task,reader=reader,proof=proof)['transfer_id']
+        self.call('wait_video_chunk',task_id=self.task,reader=reader,transfer_id=transfer,offset=0,data='YWJj')
+        self.call('wait_video_end',task_id=self.task,reader=reader,transfer_id=transfer,size=3)
+        before=self.saved();resumed=self.reconnect()['dirty']['result_wait']
+        self.assertEqual(resumed['outbox_ids'],before['outbox_ids'])
+        self.assertEqual(resumed['state'],'DELIVERING')
+        with self.assertRaises(BridgeError):self.call('wait_video_begin',task_id=self.task,reader=reader,proof=proof)
+        self.receipts_sent();self.close_pages();self.call('wait_release',task_id=self.task)
+        self.assertEqual(self.f.f.row("SELECT count(*) n FROM daily_outbox WHERE purpose='answer'")['n'],1)
+
     def test_7200_seconds_heartbeats_renew_lease_and_finish_once(self):
         for _ in range(120):
             self.now+=60;self.call('ping')
@@ -91,7 +173,7 @@ class AnswerWaitTests(unittest.TestCase):
         with self.f.f.store.transaction() as c:
             c.execute("UPDATE outbox SET state='SENT' WHERE id=?",(mids[1],))
             c.execute("UPDATE daily_outbox SET platform_message_id='image-2' WHERE id=?",(mids[1],))
-        self.call('wait_release',task_id=self.task)
+        self.close_pages();self.call('wait_release',task_id=self.task)
         self.assertEqual(self.saved()['original']['document_id'],self.f.bound['document_id'])
         self.assertEqual(self.saved()['reader_phase'],'CLOSED')
 
@@ -111,7 +193,7 @@ class AnswerWaitTests(unittest.TestCase):
         self.f.f.store.recover_execution();self.now+=3601
         self.host=DailyNativeHost(self.f.root,'chrome-extension://'+'a'*32+'/',clock=lambda:self.now)
         self.addCleanup(self.host.close);self.f.host=self.host;self.f.session=None
-        hello=self.call('hello',wait_capability=waiting.CAPABILITY)
+        hello=self.call('hello',wait_capability=waiting.CAPABILITY,close_capability=waiting.CLOSE_CAPABILITY)
         self.assertEqual(hello['dirty']['task_state'],'SUCCEEDED')
         resumed=hello['dirty']['result_wait'];self.assertEqual(resumed['state'],'DELIVERING')
         for key in ('reader','binding','proof','outbox_ids','original'):self.assertEqual(resumed[key],saved[key])
@@ -124,7 +206,7 @@ class AnswerWaitTests(unittest.TestCase):
         with self.f.f.store.transaction() as c:
             c.execute("UPDATE outbox SET state='SENT' WHERE id=?",(mid,))
             c.execute("UPDATE daily_outbox SET platform_message_id='image-once' WHERE id=?",(mid,))
-        self.call('wait_release',task_id=self.task)
+        self.close_pages();self.call('wait_release',task_id=self.task)
         self.assertEqual(self.saved()['reader_phase'],'CLOSED')
         self.assertEqual(self.f.f.row('SELECT count(*) n FROM daily_image_results')['n'],1)
 
@@ -173,7 +255,7 @@ class AnswerWaitTests(unittest.TestCase):
         with self.f.f.store.transaction() as c:
             c.execute("UPDATE outbox SET state='SENT' WHERE id=?",(mid,))
             c.execute("UPDATE daily_outbox SET platform_message_id='platform-message' WHERE id=?",(mid,))
-        self.call('wait_release',task_id=self.task)
+        self.close_pages();self.call('wait_release',task_id=self.task)
         self.assertFalse(self.saved()['page_cleanup_verified'])
         self.assertEqual(self.saved()['original']['document_id'],self.f.bound['document_id'])
         self.assertEqual(self.f.f.row('SELECT clean FROM daily_executor')['clean'],1)

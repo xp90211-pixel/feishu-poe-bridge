@@ -99,7 +99,7 @@ test('source version changed consistently without expanding permissions or popup
   const pkg=JSON.parse(readFileSync(new URL('package.json',root),'utf8')),lock=JSON.parse(readFileSync(new URL('package-lock.json',root),'utf8'));
   assert.match(manifest.version,/^\d+\.\d+\.\d+$/);
   assert.equal(manifest.version_name,manifest.version+' 待验收候选版');
-  assert.equal(pkg.version,'1.0.26-rc.1');assert.equal(lock.version,pkg.version);
+  assert.equal(pkg.version,'1.0.26-rc.3');assert.equal(lock.version,pkg.version);
   assert.equal(lock.packages[''].version,pkg.version);assert.equal(manifest.externally_connectable,undefined);
   assert.equal(manifest.web_accessible_resources,undefined);assert.deepEqual(manifest.optional_host_permissions,['https://poe.com/*']);
 });

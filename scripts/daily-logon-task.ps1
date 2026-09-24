@@ -33,6 +33,7 @@ try {
         elseif ($Mode -eq 'Disable') { $DailyTask.Enabled = $false }
         elseif ($Mode -eq 'Run') {
             if (-not $DailyTask.Enabled) { throw 'DAILY_LOGON_TASK_DISABLED' }
+            if (-not $DailyTask.Definition.Settings.AllowDemandStart) { throw 'DAILY_LOGON_TASK_DEMAND_START_DISABLED' }
             $null = $DailyTask.Run($null)
         }
         $DailyTask = Read-DailyTask
@@ -46,10 +47,16 @@ try {
         $DailyDefinition = $DailyTask.Definition
         $DailyTrigger = $DailyDefinition.Triggers.Item(1)
         $DailyContract = @{}
-        if ($DailyDefinition.Triggers.Count -eq 1 -and $DailyTrigger.Type -eq 9) {
+        if ($DailyDefinition.Triggers.Count -in @(1,2) -and $DailyTrigger.Type -eq 9) {
             $DailyContract['Triggers/LogonTrigger/Enabled'] = ([bool]$DailyTrigger.Enabled).ToString().ToLowerInvariant()
             $DailyContract['Triggers/LogonTrigger/UserId'] = Resolve-DailySid $DailyTrigger.UserId
             $DailyContract['Triggers/LogonTrigger/ExecutionTimeLimit'] = $DailyTrigger.ExecutionTimeLimit
+        }
+        if ($DailyDefinition.Triggers.Count -eq 2 -and $DailyDefinition.Triggers.Item(2).Type -eq 1) {
+            $DailyRecoveryTrigger = $DailyDefinition.Triggers.Item(2)
+            $DailyContract['Triggers/TimeTrigger/Enabled'] = ([bool]$DailyRecoveryTrigger.Enabled).ToString().ToLowerInvariant()
+            $DailyContract['Triggers/TimeTrigger/ExecutionTimeLimit'] = $DailyRecoveryTrigger.ExecutionTimeLimit
+            $DailyContract['Triggers/TimeTrigger/Repetition/StopAtDurationEnd'] = ([bool]$DailyRecoveryTrigger.Repetition.StopAtDurationEnd).ToString().ToLowerInvariant()
         }
         $DailyContract['Principals/Principal/UserId'] = Resolve-DailySid $DailyDefinition.Principal.UserId
         $DailyContract['Principals/Principal/RunLevel'] = if ($DailyDefinition.Principal.RunLevel -eq 0) { 'LeastPrivilege' } else { 'HighestAvailable' }

@@ -95,11 +95,12 @@ class DailyBrowserWake:
             return False
         from .daily_image_browser import BrowserImageReads
         from .daily_image_results import DailyImageResults
-        images=BrowserImageReads(DailyImageResults(self.store))
+        results=DailyImageResults(self.store)
+        images=BrowserImageReads(results)
         if images.enabled and (images.active(c) or images.pending(c)):
             return True
         row = self.store.next_eligible(c, allow_video=self.video_enabled,
-                                      allow_video_references=self.video_enabled)
+                                      allow_video_references=self.video_enabled,allow_images=results.enabled)
         if row is None:
             return False
         snap = json.loads(row['snapshot'])
