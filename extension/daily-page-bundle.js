@@ -2,7 +2,29 @@
 (()=>{
 "use strict";
 const modules=Object.create(null);
-// daily-files.mjs sha256 336ac0780b820ca7d4df98bf1845e8b0584ca4fb354313e9ba69fbeaed7805f6
+// daily-transfer.mjs sha256 a84f46d30a19e1b2279c4456022e465c1e151d919c169efd7955c8a2081dc9c5
+modules["daily-transfer.mjs"] = (()=>{
+// Versioned, bounded transport sizes; no product file-size or output quota.
+const LEGACY_CHUNK_BYTES = 16_384;
+const MAX_CHUNK_BYTES = 65_536;
+const TRANSFER_CAPABILITY = 'daily-transfer-64k-v1';
+const base64Limit = bytes => 4 * Math.ceil(bytes / 3);
+function chunkSize(value = LEGACY_CHUNK_BYTES) {
+  if (![LEGACY_CHUNK_BYTES, MAX_CHUNK_BYTES].includes(value))
+    throw Object.assign(new Error('DAILY_TRANSFER_SIZE_UNSUPPORTED'), {code:'DAILY_TRANSFER_SIZE_UNSUPPORTED',dailyCode:'DAILY_TRANSFER_SIZE_UNSUPPORTED'});
+  return value;
+}
+function encodeChunk(bytes, encode = globalThis.btoa) {
+  // Avoid a browser-dependent argument-stack limit at larger chunk sizes.
+  const parts=[];
+  for(let offset=0;offset<bytes.length;offset+=8192)
+    parts.push(String.fromCharCode(...bytes.subarray(offset,offset+8192)));
+  return encode(parts.join(''));
+}
+
+return Object.freeze({LEGACY_CHUNK_BYTES:LEGACY_CHUNK_BYTES,MAX_CHUNK_BYTES:MAX_CHUNK_BYTES,TRANSFER_CAPABILITY:TRANSFER_CAPABILITY,base64Limit:base64Limit,chunkSize:chunkSize,encodeChunk:encodeChunk});
+})();
+// daily-files.mjs sha256 b793c0fa2b2dff4a3aebbb1bda5e34c096cc78a05113d23b673677b3a523b1f6
 modules["daily-files.mjs"] = (()=>{
 // Daily attachment_stream_v1 receiver. No DOM, network, parsing or submission.
 // The caller supplies the frozen task metadata and a current-document check.
@@ -11,12 +33,13 @@ modules["daily-files.mjs"] = (()=>{
 // returned Files there. Chrome messaging uses JSON, not transferable Files.
 // A service-worker/document loss is an interruption, never a resumable upload.
 
+const {LEGACY_CHUNK_BYTES,MAX_CHUNK_BYTES}=modules["daily-transfer.mjs"];
 const DAILY_STREAM_FORMAT = 'attachment_stream_v1';
 const DAILY_FILE_LIMIT = 30_000_000;
 const DAILY_FILE_COUNT = 5;
 const DAILY_BATCH_LIMIT = 150_000_000;
-const DAILY_CHUNK_BYTES = 16_384;
-const DAILY_FRAME_LIMIT = 32_768;
+const DAILY_CHUNK_BYTES = LEGACY_CHUNK_BYTES;
+const DAILY_FRAME_LIMIT = 98_304;
 
 const bindingKeys = ['app_id', 'tenant_key', 'user_id', 'chat_id',
   'conversation_id', 'conversation_kind', 'batch_id', 'task_id'];
@@ -99,7 +122,7 @@ function frameCopy(value) {
     result.binding = bindingCopy(result.binding);
     result.files = filesCopy(result.files);
   } else if (kind === 'chunk') {
-    require(typeof result.data === 'string' && result.data.length <= 4 * Math.ceil(DAILY_CHUNK_BYTES / 3),
+    require(typeof result.data === 'string' && result.data.length <= 4 * Math.ceil(MAX_CHUNK_BYTES / 3),
       'CHUNK_INVALID');
   }
   for (const [key, field] of Object.entries(result)) {
@@ -111,8 +134,8 @@ function frameCopy(value) {
   require(encoder.encode(JSON.stringify(result)).length <= DAILY_FRAME_LIMIT, 'FRAME_TOO_LARGE');
   return result;
 }
-function decodeChunk(data, count) {
-  require(Number.isSafeInteger(count) && count > 0 && count <= DAILY_CHUNK_BYTES, 'CHUNK_INVALID');
+function decodeChunk(data, count, limit) {
+  require(Number.isSafeInteger(count) && count > 0 && count <= limit, 'CHUNK_INVALID');
   const padding = (3 - count % 3) % 3;
   require(data.length === 4 * Math.ceil(count / 3)
     && !/[^A-Za-z0-9+/]/u.test(data.slice(0, data.length - padding))
@@ -159,7 +182,7 @@ class BlobFileBackend {
       write(fileId, offset, bytes) {
         const item = entry(fileId);
         require(!item.finished && offset === item.size, 'OFFSET_INVALID');
-        require(bytes instanceof Uint8Array && bytes.length > 0 && bytes.length <= DAILY_CHUNK_BYTES,
+        require(bytes instanceof Uint8Array && bytes.length > 0 && bytes.length <= MAX_CHUNK_BYTES,
           'CHUNK_INVALID');
         require(item.size + bytes.length <= item.metadata.actual_size, 'SIZE_MISMATCH');
         const part = new BlobConstructor([bytes]);
@@ -209,6 +232,7 @@ class DailyFileReceiver {
   #inFlight = null;
   #cleaning = null;
   #cleanupConfirmed = true;
+  #chunkBytes = LEGACY_CHUNK_BYTES;
 
   constructor({transferId, binding, files, backend = new BlobFileBackend(), check}) {
     require(token(transferId), 'TRANSFER_INVALID');
@@ -277,7 +301,8 @@ class DailyFileReceiver {
         && frame.files.length === this.#files.length
         && frame.files.every((file, index) => fileKeys.every(key => file[key] === this.#files[index][key])),
       'BINDING_MISMATCH');
-      require(frame.total_bytes === this.#total && frame.chunk_bytes === DAILY_CHUNK_BYTES, 'SIZE_MISMATCH');
+      require(frame.total_bytes === this.#total && [LEGACY_CHUNK_BYTES,MAX_CHUNK_BYTES].includes(frame.chunk_bytes), 'SIZE_MISMATCH');
+      this.#chunkBytes = frame.chunk_bytes;
       this.#state = 'RECEIVING';
       this.#code = 'DAILY_FILES_RECEIVING';
       this.#cleanupConfirmed = false;
@@ -292,7 +317,7 @@ class DailyFileReceiver {
       if (frame.kind === 'chunk') {
         require(metadata && frame.file_id === metadata.file_id, 'FILE_ORDER_INVALID');
         require(Number.isSafeInteger(frame.offset) && frame.offset === this.#offset, 'OFFSET_INVALID');
-        const bytes = decodeChunk(frame.data, frame.size);
+        const bytes = decodeChunk(frame.data, frame.size, this.#chunkBytes);
         require(this.#offset + bytes.length <= metadata.actual_size, 'SIZE_MISMATCH');
         const written = await this.#sink.write(metadata.file_id, this.#offset, bytes);
         this.#live();
@@ -383,11 +408,11 @@ class DailyFileReceiver {
 
 return Object.freeze({DAILY_STREAM_FORMAT:DAILY_STREAM_FORMAT,DAILY_FILE_LIMIT:DAILY_FILE_LIMIT,DAILY_FILE_COUNT:DAILY_FILE_COUNT,DAILY_BATCH_LIMIT:DAILY_BATCH_LIMIT,DAILY_CHUNK_BYTES:DAILY_CHUNK_BYTES,DAILY_FRAME_LIMIT:DAILY_FRAME_LIMIT,BlobFileBackend:BlobFileBackend,DailyFileReceiver:DailyFileReceiver});
 })();
-// daily-video.mjs sha256 303b5e5f677b5267637fea10169330e89828fad83431d8144a4ee2a0e0055cda
+// daily-video.mjs sha256 c3f1894a724c15b76f7f472598dbc1fa99e60bef5d6a01cd75eec827b85ed0ce
 modules["daily-video.mjs"] = (()=>{
 // Observed Omni result layout, 2026-09-20. No generation, arbitrary URL input,
 // privileged cross-origin fetch, whole-file buffering, or automatic retries.
-const CHUNK_BYTES = 16384;
+const {chunkSize,encodeChunk}=modules["daily-transfer.mjs"];
 const fail = code => Object.assign(new Error(code), {dailyCode: code});
 const require = (condition, code) => { if (!condition) throw fail(code); };
 const classes = (root, prefix) => [...root.querySelectorAll('[class]')].filter(node =>
@@ -560,7 +585,8 @@ async function inspectDailyVideoLink({inspect, window: win = globalThis}) {
 }
 
 class DailyVideoDownload {
-  constructor({inspect, window: win = globalThis}) {
+  constructor({inspect, window: win = globalThis, chunkBytes}) {
+    this.chunkBytes = chunkSize(chunkBytes);
     this.inspect = inspect; this.win = win; this.state = 'NEW'; this.size = 0;
     this.reader = null; this.controller = null; this.reading = false;
     this.pagehide = () => { void this.abort(); };
@@ -624,17 +650,17 @@ class DailyVideoDownload {
       require(Number.isSafeInteger(offset) && offset === this.size, 'DAILY_VIDEO_OFFSET_CHANGED');
       this.assertSame();
       if (this.eof) return this.finish();
-      const part = await this.bounded(() => this.reader.read(new Uint8Array(CHUNK_BYTES)));
+      const part = await this.bounded(() => this.reader.read(new Uint8Array(this.chunkBytes)));
       this.assertSame();
       require(this.state === 'OPEN' && typeof part.done === 'boolean', 'DAILY_VIDEO_DOWNLOAD_NOT_READY');
       const bytes = part.value;
-      require(bytes instanceof Uint8Array && bytes.byteLength <= CHUNK_BYTES,
+      require(bytes instanceof Uint8Array && bytes.byteLength <= this.chunkBytes,
         'DAILY_VIDEO_CHUNK_INVALID');
       if (part.done && bytes.byteLength === 0) return this.finish();
       require(bytes.byteLength > 0 && Number.isSafeInteger(this.size + bytes.byteLength)
         && (this.declared === null || this.size + bytes.byteLength <= this.declared),
       'DAILY_VIDEO_LENGTH_INVALID');
-      const data = this.win.btoa(String.fromCharCode(...bytes));
+      const data = encodeChunk(bytes,value=>this.win.btoa(value));
       this.size += bytes.byteLength;
       // A byte reader may return a final partial view with done=true. Deliver
       // those bytes once; expose EOF only after the caller acknowledges them.
@@ -671,10 +697,11 @@ class DailyVideoDownload {
 
 return Object.freeze({isBoundVideoPlayback:isBoundVideoPlayback,inspectDailyVideoResult:inspectDailyVideoResult,inspectDailyVideoLink:inspectDailyVideoLink,DailyVideoDownload:DailyVideoDownload});
 })();
-// daily-image.mjs sha256 2aab6fa0842c2748d40f12572ab04dc0b98e3931fc0e759bb2928dd0e3e0e4ee
+// daily-image.mjs sha256 8047be107fab3e6b1eff697d18812c519492d5acb6b671bfd64cb19122fe8509
 modules["daily-image.mjs"] = (()=>{
 // Actual Sunburst answer layout observed 2026-09-23. Inspect only the original
 // assistant body, excluding avatars, question attachments and arbitrary links.
+const {chunkSize,encodeChunk}=modules["daily-transfer.mjs"];
 const sourcePattern = /^https:\/\/pfst\.cf2\.poecdn\.net\/base\/image\/[0-9a-f]{64}\?w=[1-9][0-9]*&h=[1-9][0-9]*&pmaid=[1-9][0-9]*$/u;
 const fail = () => { throw Object.assign(new Error('DAILY_IMAGE_RESULT_UNVERIFIED'), {dailyCode:'DAILY_IMAGE_RESULT_UNVERIFIED'}); };
 const has = (node, prefix) => Array.from(node?.classList ?? []).some(value => value.startsWith(prefix));
@@ -738,7 +765,8 @@ async function inspectDailyImageLink({inspect,window:win=globalThis}) {
 }
 
 class DailyImageDownload {
-  constructor({inspect, window: win = globalThis}) {
+  constructor({inspect, window: win = globalThis, chunkBytes}) {
+    this.chunkBytes = chunkSize(chunkBytes);
     this.inspect = inspect; this.win = win; this.state = 'NEW'; this.size = 0;
     this.reader = null; this.controller = null; this.reading = false;
     this.pagehide = () => { void this.abort(); };
@@ -804,17 +832,17 @@ class DailyImageDownload {
       streamRequire(Number.isSafeInteger(offset) && offset === this.size, 'DAILY_IMAGE_OFFSET_CHANGED');
       this.assertSame();
       if (this.eof) return this.finish();
-      const part = await this.bounded(() => this.reader.read(new Uint8Array(16384)));
+      const part = await this.bounded(() => this.reader.read(new Uint8Array(this.chunkBytes)));
       this.assertSame();
       streamRequire(this.state === 'OPEN' && typeof part.done === 'boolean', 'DAILY_IMAGE_DOWNLOAD_NOT_READY');
       const bytes = part.value;
-      streamRequire(bytes instanceof Uint8Array && bytes.byteLength <= 16384,
+      streamRequire(bytes instanceof Uint8Array && bytes.byteLength <= this.chunkBytes,
         'DAILY_IMAGE_CHUNK_INVALID');
       if (part.done && bytes.byteLength === 0) return this.finish();
       streamRequire(bytes.byteLength > 0 && Number.isSafeInteger(this.size + bytes.byteLength)
         && (this.declared === null || this.size + bytes.byteLength <= this.declared),
       'DAILY_IMAGE_LENGTH_INVALID');
-      const data = this.win.btoa(String.fromCharCode(...bytes));
+      const data = encodeChunk(bytes,value=>this.win.btoa(value));
       this.size += bytes.byteLength;
       // A byte reader may return a final partial view with done=true. Deliver
       // those bytes once; expose EOF only after the caller acknowledges them.
@@ -851,7 +879,7 @@ class DailyImageDownload {
 
 return Object.freeze({inspectDailyImages:inspectDailyImages,inspectDailyImageLink:inspectDailyImageLink,DailyImageDownload:DailyImageDownload});
 })();
-// daily-page.mjs sha256 a4bc31a358d48b109938620e757a444caa4e274c1d84b94f9d4daea0a5201c88
+// daily-page.mjs sha256 4d0ce87844f4e7bd078abf8e8abb9b0481d659903247c4f5fa864a000cf181b2
 modules["daily-page.mjs"] = (()=>{
 // Ordinary daily path. Selectors are reused from the historical Poe adapters;
 // this module and fixtures do not establish current upstream compatibility.
@@ -1606,7 +1634,7 @@ function createDailyPageAdapter({document: doc = globalThis.document,
           require(!state.imageDownload || state.imageDownload.state==='ENDED'
             && args.position>state.imagePosition,'DAILY_IMAGE_DOWNLOAD_ALREADY_ATTEMPTED');
           state.imagePosition=args.position;
-          state.imageDownload=new DailyImageDownload({window:win,inspect:()=>{
+          state.imageDownload=new DailyImageDownload({window:win,chunkBytes:args.chunk_bytes,inspect:()=>{
             const checked=checkedImages(state);return {ready:true,...checked.images[state.imagePosition]};
           }});
           return {ok:true,...await state.imageDownload.open()};
@@ -1615,7 +1643,7 @@ function createDailyPageAdapter({document: doc = globalThis.document,
         return {ok:true,...await state.imageDownload.next(args.offset)};
       } catch(error){return {ok:false,code:error.dailyCode??'DAILY_IMAGE_DOWNLOAD_FAILED'};}
     },
-    async resultVideo(job, action, offset) {
+    async resultVideo(job, action, offset, chunkBytes) {
       try {
         const state=resultCheck;
         require(state && same(state.job,jobCopy(job)), 'DAILY_VIDEO_BINDING_CHANGED');
@@ -1625,7 +1653,7 @@ function createDailyPageAdapter({document: doc = globalThis.document,
         if(action==='open'){
           require(!state.videoDownload,'DAILY_VIDEO_DOWNLOAD_ALREADY_ATTEMPTED');
           checkedVideo(state);
-          state.videoDownload=new DailyVideoDownload({window:win,inspect:()=>checkedVideo(state)});
+          state.videoDownload=new DailyVideoDownload({window:win,chunkBytes,inspect:()=>checkedVideo(state)});
           return {ok:true,...await state.videoDownload.open()};
         }
         require(action==='read' && state.videoDownload,'DAILY_VIDEO_DOWNLOAD_NOT_READY');
@@ -2042,12 +2070,12 @@ function createDailyPageAdapter({document: doc = globalThis.document,
       return {ok:true, code:state.videoLink.available ? 'DAILY_VIDEO_LINK_READY' : 'DAILY_VIDEO_LINK_UNAVAILABLE',
         ...state.videoLink};
     }); },
-    async videoOpen(job) { return invoke(job, async state => {
+    async videoOpen(job, chunkBytes) { return invoke(job, async state => {
       require(!state.linkReview && state.videoLink?.available !== true, 'DAILY_VIDEO_LINK_ONLY');
       require(isVideo(state.job) && state.phase === 'COMPLETE'
         && !state.videoDownload, 'DAILY_VIDEO_DOWNLOAD_ALREADY_ATTEMPTED');
       checkedVideo(state);
-      state.videoDownload = new DailyVideoDownload({window: win, inspect: () => checkedVideo(state)});
+      state.videoDownload = new DailyVideoDownload({window: win, chunkBytes, inspect: () => checkedVideo(state)});
       return {ok: true, code: 'DAILY_VIDEO_DOWNLOAD_OPEN', ...await state.videoDownload.open()};
     }); },
     async videoRead(job, offset) { return invoke(job, async state => {
@@ -2109,7 +2137,7 @@ function createDailyPageAdapter({document: doc = globalThis.document,
 
 return Object.freeze({createDailyPageAdapter:createDailyPageAdapter});
 })();
-// daily-content.mjs sha256 0b82b5b439537a817a707ade87be9226a300e13b42973269952001757f96252e
+// daily-content.mjs sha256 db27617d756f9a3798b323dc980d30f8fbbb63a99202e4a98997af2d48f144de
 modules["daily-content.mjs"] = (()=>{
 const {DailyFileReceiver}=modules["daily-files.mjs"];
 const {createDailyPageAdapter}=modules["daily-page.mjs"];
@@ -2138,7 +2166,7 @@ function installDailyContent() {
           return page.resultImage(resultCheckJob,action.slice('result_image_'.length),args);
         if (['result_video_open','result_video_read','result_video_abort'].includes(action)
           && args.task_id===resultCheckJob.task_id)
-          return page.resultVideo(resultCheckJob,action.slice('result_video_'.length),args.offset);
+          return page.resultVideo(resultCheckJob,action.slice('result_video_'.length),args.offset,args.chunk_bytes);
         if (!['video_recheck_close','result_check_close'].includes(action) || args.task_id!==resultCheckJob.task_id)
           return error('DAILY_VIDEO_RECHECK_READ_ONLY');
         return page.recheckClose(resultCheckJob,args.binding);
@@ -2198,7 +2226,7 @@ function installDailyContent() {
       if (action==='verify_parameters') return page.verifyParameters(current);
       if (action==='verify_video_close' || action==='verify_result_close') return page.verifyVideoClose(current,args.binding);
       if (action==='video_link') return page.videoLink(current);
-      if (action==='video_open') return page.videoOpen(current);
+      if (action==='video_open') return page.videoOpen(current,args.chunk_bytes);
       if (action==='video_read') return page.videoRead(current,args.offset);
       if (action==='video_abort') return page.videoAbort(current);
       if (action==='cleanup' || action==='link_review_release' && recovery==='link') {

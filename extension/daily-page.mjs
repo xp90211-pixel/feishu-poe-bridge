@@ -751,7 +751,7 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
           require(!state.imageDownload || state.imageDownload.state==='ENDED'
             && args.position>state.imagePosition,'DAILY_IMAGE_DOWNLOAD_ALREADY_ATTEMPTED');
           state.imagePosition=args.position;
-          state.imageDownload=new DailyImageDownload({window:win,inspect:()=>{
+          state.imageDownload=new DailyImageDownload({window:win,chunkBytes:args.chunk_bytes,inspect:()=>{
             const checked=checkedImages(state);return {ready:true,...checked.images[state.imagePosition]};
           }});
           return {ok:true,...await state.imageDownload.open()};
@@ -760,7 +760,7 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
         return {ok:true,...await state.imageDownload.next(args.offset)};
       } catch(error){return {ok:false,code:error.dailyCode??'DAILY_IMAGE_DOWNLOAD_FAILED'};}
     },
-    async resultVideo(job, action, offset) {
+    async resultVideo(job, action, offset, chunkBytes) {
       try {
         const state=resultCheck;
         require(state && same(state.job,jobCopy(job)), 'DAILY_VIDEO_BINDING_CHANGED');
@@ -770,7 +770,7 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
         if(action==='open'){
           require(!state.videoDownload,'DAILY_VIDEO_DOWNLOAD_ALREADY_ATTEMPTED');
           checkedVideo(state);
-          state.videoDownload=new DailyVideoDownload({window:win,inspect:()=>checkedVideo(state)});
+          state.videoDownload=new DailyVideoDownload({window:win,chunkBytes,inspect:()=>checkedVideo(state)});
           return {ok:true,...await state.videoDownload.open()};
         }
         require(action==='read' && state.videoDownload,'DAILY_VIDEO_DOWNLOAD_NOT_READY');
@@ -1187,12 +1187,12 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
       return {ok:true, code:state.videoLink.available ? 'DAILY_VIDEO_LINK_READY' : 'DAILY_VIDEO_LINK_UNAVAILABLE',
         ...state.videoLink};
     }); },
-    async videoOpen(job) { return invoke(job, async state => {
+    async videoOpen(job, chunkBytes) { return invoke(job, async state => {
       require(!state.linkReview && state.videoLink?.available !== true, 'DAILY_VIDEO_LINK_ONLY');
       require(isVideo(state.job) && state.phase === 'COMPLETE'
         && !state.videoDownload, 'DAILY_VIDEO_DOWNLOAD_ALREADY_ATTEMPTED');
       checkedVideo(state);
-      state.videoDownload = new DailyVideoDownload({window: win, inspect: () => checkedVideo(state)});
+      state.videoDownload = new DailyVideoDownload({window: win, chunkBytes, inspect: () => checkedVideo(state)});
       return {ok: true, code: 'DAILY_VIDEO_DOWNLOAD_OPEN', ...await state.videoDownload.open()};
     }); },
     async videoRead(job, offset) { return invoke(job, async state => {

@@ -7,6 +7,7 @@ import {shutdownHeadlessWindows,ensureHeadlessBootstrap} from './daily-headless-
 import {ResultCheck,IMAGE_READER_CAPABILITY} from './daily-result-check.mjs';
 import {receiveOriginalImage} from './daily-image-client.mjs';
 import {closeWaitPages,RESULT_CLOSE_CAPABILITY} from './daily-wait-close.mjs';
+import {LEGACY_CHUNK_BYTES,MAX_CHUNK_BYTES,TRANSFER_CAPABILITY,base64Limit} from './daily-transfer.mjs';
 const ORIGIN={origins:['https://poe.com/*']};
 const CODE=/^[A-Z][A-Z0-9_]{0,95}$/;
 const fail=code=>Object.assign(new Error(code),{code});
@@ -36,6 +37,7 @@ export class DailyNativeClient {
     this.prebindAvailable=false;
     this.closeAvailable=false;
     this.maintenance=maintenance;this.runId=null;
+    this.chunkBytes=LEGACY_CHUNK_BYTES;
   }
   get busy(){return Boolean(this.port||this.running||this.job);}
   status(){return {ok:this.running,state:this.running?'RUNNING':'STOPPED',code:this.code,
@@ -88,6 +90,13 @@ export class DailyNativeClient {
       ...(this.headless&&this.maintenance?{maintenance:await this.maintenance.hello()}:{})});
     if (typeof hello.session!=='string'||!/^[0-9a-f]{32}$/.test(hello.session)) throw fail('DAILY_NATIVE_RESPONSE_INVALID');
     this.session=hello.session;
+    this.chunkBytes=LEGACY_CHUNK_BYTES;
+    if(hello.transfer_capability!==undefined){
+      if(hello.transfer_capability!==TRANSFER_CAPABILITY)throw fail('DAILY_TRANSFER_SIZE_UNSUPPORTED');
+      const configured=await this.request('transfer_configure',{chunk_bytes:MAX_CHUNK_BYTES});
+      if(configured.chunk_bytes!==MAX_CHUNK_BYTES)throw fail('DAILY_NATIVE_RESPONSE_INVALID');
+      this.chunkBytes=MAX_CHUNK_BYTES;
+    }
     this.runId=hello.run_id;
     this.recheckAvailable=hello.result_wait_available===true;
     this.imageAvailable=hello.image_browser_available===true;
@@ -458,7 +467,7 @@ export class DailyNativeClient {
     return result;
   }
   async receiveVideo(transfer_id,context) {
-    await this.videoOperation('video_open');
+    await this.videoOperation('video_open',{chunk_bytes:this.chunkBytes});
     let size=0;
     while(true) {
       await this.request('ping');
@@ -469,8 +478,8 @@ export class DailyNativeClient {
         if(ended.complete!==true)throw fail('DAILY_NATIVE_RESPONSE_INVALID');
         return;
       }
-      if(frame.done!==false||frame.offset!==size||typeof frame.data!=='string'||frame.data.length>21848
-        ||!Number.isSafeInteger(frame.size)||frame.size<=size||frame.size-size>16384)throw fail('DAILY_VIDEO_CHUNK_INVALID');
+      if(frame.done!==false||frame.offset!==size||typeof frame.data!=='string'||frame.data.length>base64Limit(this.chunkBytes)
+        ||!Number.isSafeInteger(frame.size)||frame.size<=size||frame.size-size>this.chunkBytes)throw fail('DAILY_VIDEO_CHUNK_INVALID');
       const ack=await this.request('video_chunk',{...context(),transfer_id,offset:size,data:frame.data});
       if(ack.received_bytes!==frame.size)throw fail('DAILY_NATIVE_RESPONSE_INVALID');
       size=frame.size;
@@ -542,7 +551,7 @@ export class DailyNativeClient {
     if(!/^[0-9a-f]{32}$/.test(transfer_id??''))throw fail('DAILY_NATIVE_RESPONSE_INVALID');
     let size=0;
     try{
-      await checker.call('result_video_open',{task_id});
+      await checker.call('result_video_open',{task_id,chunk_bytes:this.chunkBytes});
       while(this.running&&!this.stopping){
         await this.request('ping');
         const frame=await checker.call('result_video_read',{task_id,offset:size});
@@ -552,8 +561,8 @@ export class DailyNativeClient {
           if(ended.complete!==true)throw fail('DAILY_NATIVE_RESPONSE_INVALID');
           return;
         }
-        if(frame.done!==false||frame.offset!==size||typeof frame.data!=='string'||frame.data.length>21848
-          ||!Number.isSafeInteger(frame.size)||frame.size<=size||frame.size-size>16384)throw fail('DAILY_VIDEO_CHUNK_INVALID');
+        if(frame.done!==false||frame.offset!==size||typeof frame.data!=='string'||frame.data.length>base64Limit(this.chunkBytes)
+          ||!Number.isSafeInteger(frame.size)||frame.size<=size||frame.size-size>this.chunkBytes)throw fail('DAILY_VIDEO_CHUNK_INVALID');
         const ack=await this.request('wait_video_chunk',{task_id,reader,transfer_id,offset:size,data:frame.data});
         if(ack.received_bytes!==frame.size)throw fail('DAILY_NATIVE_RESPONSE_INVALID');
         size=frame.size;
@@ -564,7 +573,7 @@ export class DailyNativeClient {
   async waitForAnswer(saved=null){
     const task_id=this.job.task_id,started=saved? saved.started*1000:this.clock();
     let binding=saved?.binding??null,checker=null,stable=0,last=null,pair=null,pairSince=0;
-    let interval=2000,lastRefresh=this.clock(),pendingRefresh=saved?.reader_phase==='REFRESHING';
+    let interval=2000,networkInterval=2000,lastRefresh=this.clock(),pendingRefresh=saved?.reader_phase==='REFRESHING';
     const transient=new Set(['DAILY_PAGE_OPERATION_TIMEOUT','DAILY_VIDEO_RECHECK_OPERATION_TIMEOUT',
       'DAILY_EXECUTOR_PAGE_PAUSED','DAILY_PAGE_DISPATCH_EXPIRED','DAILY_RESULT_NETWORK_UNAVAILABLE','DAILY_PAGE_LOADING']);
     const makeChecker=reader=>this.resultCheck({chromeAPI:this.chrome,job:this.job,binding,originalTab:this.tab,
@@ -640,8 +649,14 @@ export class DailyNativeClient {
           await this.request('wait_reader',{task_id,event:'refreshed',reader});pendingRefresh=false;lastRefresh=this.clock();
         }
       }
-      await this.heartbeatPause(result?.complete?500:interval);
-      if(!result?.complete)interval=Math.min(30000,Math.ceil(interval*1.5));
+      // Slow down only failed reads. A healthy long generation must not add
+      // another 30 seconds before we notice its completed, stable result.
+      await this.heartbeatPause(result?.complete?500:state==='NETWORK'?networkInterval:interval);
+      if(state==='NETWORK')networkInterval=Math.min(30000,Math.ceil(networkInterval*1.5));
+      else {
+        networkInterval=2000;
+        if(!result?.complete)interval=Math.min(5000,Math.ceil(interval*1.5));
+      }
     }
     throw fail('DAILY_CLIENT_STOPPING');
   }

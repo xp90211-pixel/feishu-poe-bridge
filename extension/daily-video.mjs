@@ -1,6 +1,6 @@
 // Observed Omni result layout, 2026-09-20. No generation, arbitrary URL input,
 // privileged cross-origin fetch, whole-file buffering, or automatic retries.
-const CHUNK_BYTES = 16384;
+import {chunkSize,encodeChunk} from './daily-transfer.mjs';
 const fail = code => Object.assign(new Error(code), {dailyCode: code});
 const require = (condition, code) => { if (!condition) throw fail(code); };
 const classes = (root, prefix) => [...root.querySelectorAll('[class]')].filter(node =>
@@ -173,7 +173,8 @@ export async function inspectDailyVideoLink({inspect, window: win = globalThis})
 }
 
 export class DailyVideoDownload {
-  constructor({inspect, window: win = globalThis}) {
+  constructor({inspect, window: win = globalThis, chunkBytes}) {
+    this.chunkBytes = chunkSize(chunkBytes);
     this.inspect = inspect; this.win = win; this.state = 'NEW'; this.size = 0;
     this.reader = null; this.controller = null; this.reading = false;
     this.pagehide = () => { void this.abort(); };
@@ -237,17 +238,17 @@ export class DailyVideoDownload {
       require(Number.isSafeInteger(offset) && offset === this.size, 'DAILY_VIDEO_OFFSET_CHANGED');
       this.assertSame();
       if (this.eof) return this.finish();
-      const part = await this.bounded(() => this.reader.read(new Uint8Array(CHUNK_BYTES)));
+      const part = await this.bounded(() => this.reader.read(new Uint8Array(this.chunkBytes)));
       this.assertSame();
       require(this.state === 'OPEN' && typeof part.done === 'boolean', 'DAILY_VIDEO_DOWNLOAD_NOT_READY');
       const bytes = part.value;
-      require(bytes instanceof Uint8Array && bytes.byteLength <= CHUNK_BYTES,
+      require(bytes instanceof Uint8Array && bytes.byteLength <= this.chunkBytes,
         'DAILY_VIDEO_CHUNK_INVALID');
       if (part.done && bytes.byteLength === 0) return this.finish();
       require(bytes.byteLength > 0 && Number.isSafeInteger(this.size + bytes.byteLength)
         && (this.declared === null || this.size + bytes.byteLength <= this.declared),
       'DAILY_VIDEO_LENGTH_INVALID');
-      const data = this.win.btoa(String.fromCharCode(...bytes));
+      const data = encodeChunk(bytes,value=>this.win.btoa(value));
       this.size += bytes.byteLength;
       // A byte reader may return a final partial view with done=true. Deliver
       // those bytes once; expose EOF only after the caller acknowledges them.

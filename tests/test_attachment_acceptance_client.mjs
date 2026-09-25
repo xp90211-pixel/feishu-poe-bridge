@@ -378,7 +378,7 @@ test('a running workflow refuses a diagnostic probe without disturbing its previ
 });
 
 function popupRuntimeFixture({reply,respond,hold=false,diagnosticAPI={},timers={setTimeout,clearTimeout}}={}){
-  const html=readFileSync(new URL('../extension/popup.html',import.meta.url),'utf8');
+  const html=readFileSync(new URL('./legacy-extension/popup.html',import.meta.url),'utf8');
   const elements=Object.fromEntries([...html.matchAll(/<[^>]+id="([^"]+)"[^>]*>/g)].map(([tag,id])=>{
     const handlers={};return [id,{disabled:tag.includes('disabled'),textContent:'',handlers,
       addEventListener(type,handler){handlers[type]=handler;}}];
@@ -394,7 +394,7 @@ function popupRuntimeFixture({reply,respond,hold=false,diagnosticAPI={},timers={
     if(respond)return respond(request.action);
     return {ok:true,state:'RUNNING',code:'ATTACHMENT_ACCEPTANCE_RUNNING'};
   }}};
-  const source=readFileSync(new URL('../extension/popup.js',import.meta.url),'utf8').replace(/^import .+;\r?$/gm,'');
+  const source=readFileSync(new URL('./legacy-extension/popup.js',import.meta.url),'utf8').replace(/^import .+;\r?$/gm,'');
   runInNewContext(source,{chrome,...timers,readDailyPopupDiagnostics,document:{getElementById:id=>{
     assert.ok(elements[id],`actual popup has ${id}`);return elements[id];
   }}});

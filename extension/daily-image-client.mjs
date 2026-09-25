@@ -1,4 +1,5 @@
 // The same Native consumer reads a stored result; this path has no submit API.
+import {chunkSize,base64Limit} from './daily-transfer.mjs';
 const fail=code=>Object.assign(new Error(code),{code});
 const canonical=value=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'
   ?Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])])):value;
@@ -8,6 +9,7 @@ const transient=new Set(['DAILY_IMAGE_PUBLIC_LINK_NETWORK_WAIT','DAILY_IMAGE_NET
   'DAILY_IMAGE_DOWNLOAD_IDLE_TIMEOUT','DAILY_IMAGE_DOWNLOAD_FAILED','DAILY_RESULT_NETWORK_UNAVAILABLE','DAILY_PAGE_LOADING']);
 
 export async function receiveOriginalImage(client,offer,borrowed=null,{cleanupOnly=false}={}) {
+  const chunkBytes=chunkSize(client.chunkBytes);
   const {transfer_id,job,binding,position,image}=offer;
   if(!/^[0-9a-f]{32}$/.test(transfer_id??'') || job?.model?.profile!=='sunburst-image-v1'
     || !Number.isSafeInteger(position) || position<0 || !same(Boolean(borrowed),offer.borrowed))
@@ -63,7 +65,7 @@ export async function receiveOriginalImage(client,offer,borrowed=null,{cleanupOn
       readFile=decision.read_file;
     }
     if(!cleanupOnly && readFile){
-      const metadata=await checker.call('result_image_open',{task_id:job.task_id,position,image});
+      const metadata=await checker.call('result_image_open',{task_id:job.task_id,position,image,chunk_bytes:chunkBytes});
       if((await request('image_begin',{reader:checker.reader,image,mime:metadata.mime,declared_size:metadata.declared_size})).started!==true)
         throw fail('DAILY_NATIVE_RESPONSE_INVALID');
       let size=0;
@@ -75,8 +77,8 @@ export async function receiveOriginalImage(client,offer,borrowed=null,{cleanupOn
           if((await request('image_end',{reader:checker.reader,size})).complete!==true)throw fail('DAILY_NATIVE_RESPONSE_INVALID');
           break;
         }
-        if(frame.done!==false || frame.offset!==size || typeof frame.data!=='string' || frame.data.length>21848
-          || !Number.isSafeInteger(frame.size) || frame.size<=size || frame.size-size>16384)throw fail('DAILY_IMAGE_CHUNK_INVALID');
+        if(frame.done!==false || frame.offset!==size || typeof frame.data!=='string' || frame.data.length>base64Limit(chunkBytes)
+          || !Number.isSafeInteger(frame.size) || frame.size<=size || frame.size-size>chunkBytes)throw fail('DAILY_IMAGE_CHUNK_INVALID');
         if((await request('image_chunk',{reader:checker.reader,offset:size,data:frame.data})).received_bytes!==frame.size)
           throw fail('DAILY_NATIVE_RESPONSE_INVALID');
         size=frame.size;

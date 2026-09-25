@@ -64,6 +64,12 @@ class HeadlessLifecycle:
                 running = c.execute("SELECT 1 FROM tasks WHERE state='RUNNING'").fetchone() is not None
             if not health['feishu_connected']:
                 return 'DAILY_HEADLESS_GATEWAY_NOT_READY'
+            from .daily_headless_resume import read, KEY, resume
+            with closing(self.store.connect()) as c:
+                permit = read(c, KEY)
+            if (permit.get('recovery') == 'closed-ready-instance'
+                    and permit.get('context', {}).get('launch') == launch):
+                return resume(self, config, launch)
             if browser.get('binding_id') == config['binding_id'] and browser.get('state') == 'REVIEW_REQUIRED':
                 return 'DAILY_HEADLESS_REVIEW_REQUIRED'
             if browser.get('binding_id') == config['binding_id'] and browser.get('state') == 'STOP_REQUESTED':

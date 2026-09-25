@@ -15,6 +15,17 @@ from bridge.domain import BridgeError
 
 
 class BrowserImageTests(unittest.TestCase):
+    def test_negotiated_image_chunk_has_no_legacy_size_leak_or_offset_replay(self):
+        self.start(mode='file')
+        self.browser.begin(self.transfer,self.reader,image_item(),'image/webp',65536)
+        data=base64.b64encode(b'i'*65536).decode()
+        with self.assertRaisesRegex(BridgeError,'CHUNK_INVALID'):
+            self.browser.append(self.transfer,self.reader,0,data)
+        self.assertEqual(self.browser.append(self.transfer,self.reader,0,data,chunk_bytes=65536),65536)
+        with self.assertRaisesRegex(BridgeError,'OFFSET_CHANGED'):
+            self.browser.append(self.transfer,self.reader,0,data,chunk_bytes=65536)
+        self.browser.finish(self.transfer,self.reader,65536)
+
     def setUp(self):
         self.f=image_fixtures.DailyImageResultsTests();self.f.setUp();self.addCleanup(self.f.doCleanups)
         self.store=self.f.f.store

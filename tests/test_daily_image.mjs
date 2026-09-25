@@ -151,3 +151,12 @@ test('Native closing acknowledgement lost before remove preserves the result for
   await receiveOriginalImage(f.client,f.offer,null,{cleanupOnly:true});
   assert.deepEqual(f.calls,['resume-close','image_release']);
 });
+
+test('64KiB original image reads bounded chunks and rejects replay without a second GET',async()=>{
+  const f=fixture({size:131073}),d=new DailyImageDownload({window:f.win,inspect:f.inspect,chunkBytes:65536});
+  await d.open();const first=await d.next(0);assert.equal(first.size,65536);
+  assert.equal(first.data.length,87384);
+  const second=await d.next(first.size);assert.equal(second.size,131072);
+  await assert.rejects(d.next(0),{dailyCode:'DAILY_IMAGE_OFFSET_CHANGED'});
+  assert.equal(f.calls.length,1);assert.equal(d.state,'FAILED');
+});

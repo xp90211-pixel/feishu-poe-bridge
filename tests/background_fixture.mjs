@@ -49,7 +49,7 @@ export function backgroundFixture(){
       f.works.push({resolve});return work;
     }});}
   }
-  const source=readFileSync(new URL('../extension/background.js',import.meta.url),'utf8').replace(/^import .+;\r?$/gm,'');
+  const source=readFileSync(new URL('./legacy-extension/background.js',import.meta.url),'utf8').replace(/^import .+;\r?$/gm,'');
   runInNewContext(source,{chrome:api,FileSelectionObservationClient:Selector,AttachmentAcceptanceClient:Acceptance,AttachmentRefreshClient,
     VideoPageWorkflow:Video,DailyController:Daily,createVideoPageAdapter:options=>{f.pageOptions=options;return {candidateAdapter:true};},
     ExtensionDevControl:class{constructor(options){f.dev=this;f.devOptions=options;}install(){}},

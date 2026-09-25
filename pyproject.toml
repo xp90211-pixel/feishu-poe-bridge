@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "feishu-poe-bridge"
-version = "1.0.26rc3"
+version = "1.0.26rc4"
 description = "Windows local Feishu private-topic bridge to a signed-in Poe browser"
 requires-python = ">=3.11"
 dependencies = []

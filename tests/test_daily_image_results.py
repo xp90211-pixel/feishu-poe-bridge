@@ -435,7 +435,7 @@ class DailyImageResultsTests(unittest.TestCase):
         self.drain_files(1)
         self.assertEqual(self.uploads[0][1],payload)
         self.assertTrue(self.uploads[0][0].endswith('.webp'))
-        self.assertEqual(set(response.read_sizes),{16384})
+        self.assertEqual(set(response.read_sizes),{65536})
 
     def test_text_completion_cannot_disguise_generated_image(self):
         with self.assertRaisesRegex(BridgeError, 'DAILY_IMAGE_RESULT_REQUIRED'):

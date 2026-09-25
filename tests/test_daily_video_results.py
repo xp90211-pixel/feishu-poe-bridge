@@ -53,6 +53,20 @@ def video_record(f, *, user='alice', chat='VideoChat1234'):
 
 
 class DailyVideoResultsTests(unittest.TestCase):
+    def test_negotiated_64k_preserves_fsync_ack_and_rejects_legacy_or_duplicate_offsets(self):
+        self.begin(declared_size=65537)
+        with self.assertRaisesRegex(BridgeError,'CHUNK_INVALID'):self.append(b'v'*65536)
+        with patch('bridge.daily_video_results.os.fsync',wraps=os.fsync) as sync:
+            self.assertEqual(self.append(b'v'*65536,chunk_bytes=65536),65536)
+            self.assertEqual(sync.call_count,1)
+        self.assertEqual(self.result()['size'],65536)
+        with self.assertRaisesRegex(BridgeError,'OFFSET_CHANGED'):
+            self.append(b'v'*65536,chunk_bytes=65536)
+        with self.assertRaisesRegex(BridgeError,'CHUNK_INVALID'):
+            self.append(b'v'*65537,offset=65536,chunk_bytes=65536)
+        self.assertEqual(self.append(b'v',offset=65536,chunk_bytes=65536),65537)
+        self.finish(65537)
+
     def setUp(self):
         self.f=fixtures.DailyServiceTests();self.f.setUp();self.addCleanup(self.f.doCleanups)
         self.root=Path(self.f.tmp.name)

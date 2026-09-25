@@ -1,6 +1,8 @@
 import json
 import time
 import unittest
+from contextlib import closing
+from unittest.mock import patch
 
 from bridge import daily_answer_wait as waiting
 from bridge.daily_native import DailyNativeHost
@@ -147,6 +149,32 @@ class AnswerWaitTests(unittest.TestCase):
         with self.assertRaises(BridgeError):
             self.call('complete',**self.f.bound,permit=self.permit,question_id='message-101',answer_id='message-102',answer='duplicate')
         self.assertEqual(self.f.f.row("SELECT count(*) AS n FROM daily_outbox WHERE purpose='answer'")['n'],1)
+
+    def test_frequent_renewals_validate_but_do_not_rewrite_snapshot_or_take_idle_write_locks(self):
+        store=self.f.f.store; statements=[]; connect=store.connect; before=self.saved()
+        def traced():
+            c=connect();c.set_trace_callback(statements.append);return c
+        with patch.object(store,'connect',traced):
+            for tick in range(101):
+                value=waiting.renew(store,self.task,self.host.job['lease'],self.now+tick/2)
+                self.assertEqual(value['original'],before['original'])
+        writes=[sql for sql in statements if sql.startswith(('UPDATE','INSERT','REPLACE'))]
+        self.assertEqual(len(writes),1)
+        self.assertTrue(writes[0].startswith('UPDATE tasks SET lease_until='))
+        self.assertEqual(statements.count('BEGIN IMMEDIATE'),1)
+        self.assertEqual(self.saved(),before)
+        self.assertGreater(self.f.f.store.task(self.task)['lease_until'],self.now+100)
+
+    def test_throttled_renewal_still_rejects_changed_owner_pause_and_expiry(self):
+        store=self.f.f.store;lease=self.host.job['lease']
+        with self.assertRaisesRegex(BridgeError,'DAILY_WAIT_OWNERSHIP_CHANGED'):
+            waiting.renew(store,self.task,'other-owner',self.now+1)
+        with self.assertRaisesRegex(BridgeError,'DAILY_LEASE_EXPIRED'):
+            waiting.renew(store,self.task,lease,self.now+91)
+        with store.transaction() as c:
+            value=waiting.read(c,self.task);value['state']='CANCELLED';waiting.save(c,self.task,value)
+        with self.assertRaisesRegex(BridgeError,'DAILY_WAIT_PAUSED'):
+            waiting.renew(store,self.task,lease,self.now+1)
 
     def test_image_native_completion_after_7200_seconds_is_not_text_or_video(self):
         from test_daily_image_results import image_item

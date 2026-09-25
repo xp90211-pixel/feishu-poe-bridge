@@ -233,14 +233,16 @@ class BrowserImageReads:
             c.execute("UPDATE daily_image_reads SET state='READ_LINK',updated=? WHERE outbox_id=?",(self.clock(),row['outbox_id']))
             return {'read_file':False}
 
-    def append(self, transfer, reader, offset, data):
-        require(type(offset) is int and 0 <= offset <= MAX_INTEGER and isinstance(data,str) and 0 < len(data) <= 21848,
+    def append(self, transfer, reader, offset, data, *, chunk_bytes=16384):
+        from .attachment_stream import CHUNK_BYTES, MAX_CHUNK_BYTES
+        require(type(chunk_bytes) is int and chunk_bytes in (CHUNK_BYTES, MAX_CHUNK_BYTES), 'DAILY_IMAGE_CHUNK_INVALID')
+        require(type(offset) is int and 0 <= offset <= MAX_INTEGER and isinstance(data,str) and 0 < len(data) <= 4*((chunk_bytes+2)//3),
                 'DAILY_IMAGE_CHUNK_INVALID')
         try:
             block = base64.b64decode(data, validate=True)
         except (ValueError,binascii.Error):
             require(False, 'DAILY_IMAGE_CHUNK_INVALID')
-        require(0 < len(block) <= 16384 and base64.b64encode(block).decode() == data, 'DAILY_IMAGE_CHUNK_INVALID')
+        require(0 < len(block) <= chunk_bytes and base64.b64encode(block).decode() == data, 'DAILY_IMAGE_CHUNK_INVALID')
         with self.store.transaction() as c:
             row = self.bound(c,transfer,reader)
             require(row['state'] == 'RECEIVING' and row['size'] == offset, 'DAILY_IMAGE_OFFSET_CHANGED')

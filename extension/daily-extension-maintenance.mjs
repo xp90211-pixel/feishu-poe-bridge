@@ -1,6 +1,6 @@
 // Bump BUILD with any deployed worker/import change that maintenance must verify.
 export const MAINTENANCE_CAPABILITY='daily-extension-maintenance-v1';
-export const WORKER_BUILD='daily-maintenance-20260924-v2';
+export const WORKER_BUILD='daily-transfer-20260925-v1';
 const KEY='dailyExtensionMaintenance';
 const fail=code=>Object.assign(new Error(code),{code});
 const token=value=>typeof value==='string'&&/^[0-9a-f]{32}$/.test(value);

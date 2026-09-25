@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from bridge.attachment_stream import (
     AttachmentSpool, AttachmentStream, BATCH_LIMIT, CHUNK_BYTES, FILE_COUNT,
-    FILE_LIMIT, FORMAT, TransferBinding, WIRE_FRAME_LIMIT,
+    FILE_LIMIT, FORMAT, TransferBinding, WIRE_FRAME_LIMIT, MAX_CHUNK_BYTES,
 )
 from bridge.domain import BridgeError
 from bridge.native_protocol import read_message, write_message
@@ -70,6 +70,34 @@ class ReadTracker:
 
 
 class AttachmentStreamTests(unittest.TestCase):
+    def test_negotiated_64k_transfers_all_five_30mb_files_with_bounded_native_frames(self):
+        for _ in range(5):
+            self.receive(FILE_LIMIT)
+        self.spool.freeze(task_id='task-64k')
+        stream=AttachmentStream(self.spool,binding=self.spool.binding,chunk_bytes=MAX_CHUNK_BYTES)
+        chunks=total=largest=0
+        for frame in iter(stream.next_frame,None):
+            largest=max(largest,len(json.dumps(frame).encode('utf-8')))
+            if frame['kind']=='chunk':
+                chunks+=1;total+=frame['size'];self.assertLessEqual(frame['size'],MAX_CHUNK_BYTES)
+            if frame['kind']=='begin':self.assertEqual(frame['chunk_bytes'],MAX_CHUNK_BYTES)
+        self.assertEqual((chunks,total),(2290,150_000_000))
+        self.assertLess(largest,WIRE_FRAME_LIMIT)
+        self.assertEqual(stream.state,'DONE')
+        print(json.dumps({'negotiated_64k_offline':{'chunks':chunks,'bytes':total,'largest_frame':largest,'poe_verified':False}}))
+
+    def test_negotiated_chunk_size_cannot_change_mid_stream_or_accept_arbitrary_sizes(self):
+        self.receive(70000);self.spool.freeze(task_id='task-64k')
+        for invalid in (True,65537,131072,1):
+            with self.assertRaisesRegex(BridgeError,'CHUNK_LIMIT'):
+                AttachmentStream(self.spool,binding=self.spool.binding,chunk_bytes=invalid)
+        stream=AttachmentStream(self.spool,binding=self.spool.binding,chunk_bytes=MAX_CHUNK_BYTES)
+        stream.next_frame()
+        with self.assertRaisesRegex(BridgeError,'CHUNK_LIMIT'):stream.next_frame(limit=65537)
+        self.assertEqual(stream.next_frame()['size'],65536)
+        stream.cancel()
+        with self.assertRaisesRegex(BridgeError,'TRANSFER_CLOSED'):stream.next_frame()
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='bridge-attachment-stream-')
         self.addCleanup(self.temp.cleanup)

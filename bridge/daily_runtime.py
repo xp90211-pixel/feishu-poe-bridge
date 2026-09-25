@@ -37,6 +37,7 @@ class DailyGatewayRuntime:
         self._mutex,self._event_mutex,self._health_mutex=threading.RLock(),threading.Lock(),threading.Lock()
         self._state,self._error,self._connection='NEW',None,'disconnected'
         self._workers=[]
+        self._cleanup_events={role:threading.Event() for role in ('download','upload')}
         self._gateway_lock=ProcessLock(self.root/'.local/gateway.lock')
         self._gateway_owned=False
         self._sdk_stopped=None
@@ -101,7 +102,7 @@ class DailyGatewayRuntime:
                 self.video_results.recover()
                 self.image_results.recover()
             self._state='PREPARED'
-            for role in ('delivery','download','heartbeat','browser-wake'):
+            for role in ('delivery','download','upload','heartbeat','browser-wake'):
                 thread=threading.Thread(target=self._work,args=(role,),name='daily-'+role,daemon=True)
                 self._workers.append(thread);thread.start()
             self._manager=threading.Thread(target=self._manage,name='daily-close',daemon=True)
@@ -162,20 +163,29 @@ class DailyGatewayRuntime:
         # A storage failure must not return to transport.send. On restart the
         # SENDING row becomes UNKNOWN, while task execution remains unchanged.
         self.service.delivered_receipt(item,receipt)
+        for event in self._cleanup_events.values():event.set()
 
     def _work(self,role):
+        cleanup_at = 0
         while not self._stop.is_set():
             if not self._active.wait(.1):continue
             try:
                 if role=='delivery':self._deliver()
                 elif role=='download':
                     self.files.poll_once()
-                    self.files.cleanup_expired()
+                    if self._cleanup_events[role].is_set() or time.monotonic() >= cleanup_at:
+                        self._cleanup_events[role].clear()
+                        self.files.cleanup_expired()
+                        cleanup_at = time.monotonic() + 30
+                elif role=='upload':
                     if self._connection=='connected':self.image_results.poll_once(self.transport)
-                    self.image_results.cleanup()
-                    if self._connection=='connected':
+                    if self._connection=='connected' and not self._stop.is_set():
                         self.video_results.upload_once(self.transport)
-                    self.video_results.cleanup()
+                    if self._cleanup_events[role].is_set() or time.monotonic() >= cleanup_at:
+                        self._cleanup_events[role].clear()
+                        self.image_results.cleanup()
+                        self.video_results.cleanup()
+                        cleanup_at = time.monotonic() + 30
                 elif role=='browser-wake':self.browser_wake.tick()
                 else:self._write_health()
             except Exception:

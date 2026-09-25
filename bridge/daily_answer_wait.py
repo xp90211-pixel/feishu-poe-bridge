@@ -42,8 +42,10 @@ def original(c, task, lease=None):
     return dict(row)
 
 
-def checked(c, task, lease=None):
-    job, value = original(c, task, lease), read(c, task)
+def checked(c, task, lease=None, *, value=None):
+    job = original(c, task, lease)
+    if value is None:
+        value = read(c, task)
     require(value and value.get('version') == 1 and value['original'] == {k: job[k] for k in ORIGINAL},
             'DAILY_WAIT_BINDING_CHANGED')
     return job, value
@@ -107,18 +109,32 @@ def update(store, task, lease, state, binding, now):
 
 
 def renew(store, task, lease, now):
-    """Only the live Native owner calls this after fresh gateway validation."""
+    """Validate each request, but persist a 90s lease only when 60s remain.
+
+    The immutable snapshot is not rewritten for a heartbeat. Status/binding
+    transitions still save immediately. Never reuse validation across calls.
+    """
+    def current(c):
+        value = read(c, task)
+        if value is None:
+            return None, None
+        job, value = checked(c, task, lease, value=value)
+        if job['state'] == 'RUNNING':
+            require(value['state'] in ACTIVE | {'DOWNLOADING'} and job['phase'] in ('INTENT', 'SUBMITTED', 'GENERATED'), 'DAILY_WAIT_PAUSED')
+            require(now < job['lease_until'], 'DAILY_LEASE_EXPIRED')
+        return job, value
+
+    # A consistent read snapshot avoids a write lock on every chunk/ping.
+    with closing(store.connect()) as c:
+        c.execute('BEGIN')
+        job, value = current(c)
+        if job is None or job['state'] != 'RUNNING' or job['lease_until'] - now > 60:
+            return value
     with store.transaction() as c:
-        if read(c, task) is None:
-            return
-        job, value = checked(c, task, lease)
-        if job['state'] != 'RUNNING':
-            return
-        require(value['state'] in ACTIVE | {'DOWNLOADING'} and job['phase'] in ('INTENT', 'SUBMITTED', 'GENERATED'), 'DAILY_WAIT_PAUSED')
-        require(now < job['lease_until'], 'DAILY_LEASE_EXPIRED')
-        value['heartbeat'] = now
-        save(c, task, value)
-        c.execute('UPDATE tasks SET lease_until=? WHERE id=?', (now + 90, task))
+        job, value = current(c)  # recheck after any racing cancellation/owner change
+        if job is not None and job['state'] == 'RUNNING' and job['lease_until'] - now <= 60:
+            c.execute('UPDATE tasks SET lease_until=? WHERE id=?', (now + 90, task))
+        return value
 
 
 def resumable(c, task):

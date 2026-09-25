@@ -5,7 +5,7 @@ from pathlib import Path
 import time
 import uuid
 
-from .attachment_stream import AttachmentStream
+from .attachment_stream import AttachmentStream, CHUNK_BYTES, MAX_CHUNK_BYTES
 from .daily_config import load_daily_config
 from .daily_execution import DailyExecution, DOCUMENT, TOKEN, matches, PREBIND_CAPABILITY
 from .daily_files import restore_batch
@@ -37,6 +37,7 @@ class DailyNativeHost:
         self.owned=False
         self.session,self.run_id=None,None
         self.seq=0
+        self.chunk_bytes=CHUNK_BYTES
         self.job,self.stream=None,None
         self.transfer_finished=False
         self.closed=False
@@ -70,6 +71,7 @@ class DailyNativeHost:
         value['image_capability'] = self.image_capability if self.image_reads.enabled else None
         value['prebind_capability'] = self.prebind_capability
         value['close_capability'] = self.close_capability
+        value['transfer_chunk_bytes'] = self.chunk_bytes
         if self.maintenance_worker:
             value['maintenance'] = self.maintenance_worker
         if self.wait_capability:
@@ -153,7 +155,7 @@ class DailyNativeHost:
 
     def respond(self,obj):
         require(not self.closed and type(obj) is dict,'DAILY_NATIVE_CLOSED')
-        extras={'hello':set(),'poll':{'tab_id'},'bind':{'task_id','document_id','tab_id','url'},
+        extras={'hello':set(),'transfer_configure':{'chunk_bytes'},'poll':{'tab_id'},'bind':{'task_id','document_id','tab_id','url'},
                 'prebind_release':{'task_id','tab_id','document_id','url','proof'},
                 'image_poll':{'task_id','reader'},'image_reader':{'transfer_id','event','reader'},
                 'image_begin':{'transfer_id','reader','image','mime','declared_size'},
@@ -264,6 +266,8 @@ class DailyNativeHost:
             # not prove its browser page is clean; dirty() remains mandatory.
             if not maintenance_control:self.store.recover_execution()
             reply={'session':self.session,'run_id':self.run_id,'dirty':self.dirty()}
+            # Old clients retain 16KiB; configure is only sent after this offer.
+            reply['transfer_capability']='daily-transfer-64k-v1'
             reply['prebind_recovery_available']=self.prebind_capability==PREBIND_CAPABILITY
             reply['result_close_available']=self.close_capability is not None
             reply['image_browser_available']=bool(self.image_reads.enabled and self.image_capability==IMAGE_BROWSER_CAPABILITY
@@ -303,6 +307,14 @@ class DailyNativeHost:
                         'tab_id':job['tab_id'],'document_id':job['document_id'],'recovery':{
                             'transfer_id':saved['transfer_id'],'binding':{'url':topic['poe_url'],
                                 'question_id':job['question_id'],'answer_id':job['answer_id']}}}
+        elif action=='transfer_configure':
+            require(self.owned and obj['session']==self.session and self.seq==1,
+                    'DAILY_TRANSFER_NEGOTIATION_INVALID')
+            self.health()
+            require(type(obj['chunk_bytes']) is int and obj['chunk_bytes']==MAX_CHUNK_BYTES,
+                    'DAILY_TRANSFER_SIZE_UNSUPPORTED')
+            self.chunk_bytes=MAX_CHUNK_BYTES
+            reply={'chunk_bytes':self.chunk_bytes}
         else:
             require(self.owned and obj['session']==self.session,'DAILY_NATIVE_SESSION_CHANGED')
             health=self.health()
@@ -314,9 +326,8 @@ class DailyNativeHost:
             if self.image_transfer:
                 require(action.startswith('image_') and action!='image_poll' or action=='ping', 'DAILY_IMAGE_READ_ONLY')
             if self.job and self.wait_capability:
-                from .daily_answer_wait import renew, read
-                renew(self.store,self.job['id'],self.job['lease'],self.clock())
-                with closing(self.store.connect()) as c: waiting=read(c,self.job['id'])
+                from .daily_answer_wait import renew
+                waiting=renew(self.store,self.job['id'],self.job['lease'],self.clock())
                 if waiting:
                     require(action not in ('bind','frame','prepared','intent','poll'), 'DAILY_WAIT_READ_ONLY')
                     if waiting['reader_phase'] != 'NONE':
@@ -353,7 +364,7 @@ class DailyNativeHost:
                     elif action=='image_link':
                         reply=self.image_reads.link(self.image_transfer,obj['reader'],obj['proof'])
                     elif action=='image_chunk':
-                        reply={'received_bytes':self.image_reads.append(self.image_transfer,obj['reader'],obj['offset'],obj['data'])}
+                        reply={'received_bytes':self.image_reads.append(self.image_transfer,obj['reader'],obj['offset'],obj['data'],chunk_bytes=self.chunk_bytes)}
                     elif action=='image_end':
                         self.image_reads.finish(self.image_transfer,obj['reader'],obj['size']);reply={'complete':True}
                     elif action=='image_fail':
@@ -515,7 +526,7 @@ class DailyNativeHost:
                                 value['binding']['answer_id'],None)
                             waiting.video_started(self.store,task,lease,transfer);reply={'transfer_id':transfer}
                         elif action=='wait_video_chunk':
-                            size=self.video_results.append(*fields,obj['transfer_id'],obj['offset'],obj['data'])
+                            size=self.video_results.append(*fields,obj['transfer_id'],obj['offset'],obj['data'],chunk_bytes=self.chunk_bytes)
                             reply={'received_bytes':size}
                         else:
                             mid=self.video_results.finish(*fields,obj['transfer_id'],obj['size'])
@@ -544,7 +555,7 @@ class DailyNativeHost:
                             batch=dict(c.execute('SELECT * FROM daily_batches WHERE id=?',(snap['batch_id'],)).fetchone())
                         spool=restore_batch(self.store,topic,batch,task_id=task)
                         binding=spool.reference()['binding']
-                        self.stream=AttachmentStream(spool,binding=spool.binding)
+                        self.stream=AttachmentStream(spool,binding=spool.binding,chunk_bytes=self.chunk_bytes)
                         reply={'bound':True,'transfer_id':self.stream.transfer_id,'binding':binding}
                     else:
                         self.transfer_finished=True;reply={'bound':True,'transfer_id':None,'binding':None}
@@ -580,7 +591,7 @@ class DailyNativeHost:
                     reply={'transfer_id':transfer}
                 elif action=='video_chunk':
                     size=self.video_results.append(task,lease,obj['document_id'],obj['tab_id'],obj['transfer_id'],
-                                                   obj['offset'],obj['data'])
+                                                   obj['offset'],obj['data'],chunk_bytes=self.chunk_bytes)
                     reply={'received_bytes':size}
                 elif action=='images_complete':
                     require(self.models_capability==MODELS_CAPABILITY and self.image_results.enabled,'DAILY_MODEL_CAPABILITY_NOT_READY')

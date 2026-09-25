@@ -15,7 +15,7 @@ import subprocess
 import sys
 import zipfile
 
-VERSION = '1.0.26-rc.3'
+VERSION = '1.0.26-rc.4'
 SOURCE_ROOTS = {'bridge', 'config', 'examples', 'extension', 'scripts', 'tests', 'tools', 'release'}
 ROOT_FILES = {'.env.example', '.gitattributes', '.gitignore', 'package.json', 'package-lock.json',
               'pyproject.toml', 'requirements-feishu.txt', 'requirements-feishu-win-py312.lock.txt',
@@ -72,6 +72,45 @@ def archive(directory, target, prefix):
             output.writestr(info, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
 
 
+def extension_files(directory, manifest):
+    """Production closure, including the explicitly injected page bundle.
+
+    Keep development modules in the source/test export, never in install ZIPs.
+    Unknown references fail the export instead of producing a broken package.
+    """
+    directory=Path(directory).resolve()
+    pending=[manifest['background']['service_worker'],manifest['action']['default_popup'],
+             'daily-page-bundle.js']
+    names=set()
+    while pending:
+        name=pending.pop()
+        if name in names:continue
+        path=directory/name
+        if (PurePosixPath(name).is_absolute() or '..' in PurePosixPath(name).parts
+                or path.is_symlink() or not path.resolve().is_relative_to(directory) or not path.is_file()):
+            raise ValueError('RELEASE_EXTENSION_DEPENDENCY_INVALID: '+name)
+        names.add(name)
+        text=path.read_text(encoding='utf-8')
+        if path.suffix in ('.mjs','.js'):
+            refs=re.findall(r'''^\s*(?:import|export)\s+(?:[^;]*?\s+from\s*)?["']([^"']+)["']''',text,re.M)
+        elif path.suffix=='.html':
+            refs=re.findall(r'''(?:src|href)=["']([^"']+)["']''',text)
+        else:refs=[]
+        for ref in refs:
+            if '://' in ref or ref.startswith('/') or '..' in PurePosixPath(ref).parts:
+                raise ValueError('RELEASE_EXTENSION_DEPENDENCY_INVALID: '+ref)
+            pending.append((PurePosixPath(name).parent/ref).as_posix())
+    return sorted(names)
+
+
+def copy_extension(source, target, manifest):
+    target.mkdir()
+    for name in extension_files(source,manifest):
+        destination=target/name;destination.parent.mkdir(parents=True,exist_ok=True)
+        shutil.copyfile(source/name,destination)
+    (target/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n',encoding='utf-8',newline='\n')
+
+
 def export(root, output, commit):
     root, output = Path(root).resolve(), Path(output).resolve()
     if output.exists() or not re.fullmatch('[0-9a-f]{40}', commit):
@@ -95,7 +134,6 @@ def export(root, output, commit):
     if regular['version'] != '1.0.24':
         raise ValueError('RELEASE_REGULAR_VERSION_CHANGED')
     dedicated = output / 'headless-extension'
-    shutil.copytree(source / 'extension', dedicated)
     manifest = {**regular, 'version': '1.0.26', 'version_name': '1.0.26 专用无头候选',
                 'name': 'Feishu Poe Bridge — 专用无头候选',
                 'description': '专用Chrome日常执行组件；全新无头安装向导尚未提供，使用前请阅读安装说明。',
@@ -103,7 +141,9 @@ def export(root, output, commit):
                 'background': {'service_worker': 'daily-headless-worker.mjs', 'type': 'module'},
                 'action': {'default_popup': 'daily-headless-popup.html', 'default_title': '专用Chrome候选'}}
     manifest.pop('key', None)
-    (dedicated / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2)+'\n', encoding='utf-8', newline='\n')
+    ordinary=output/'regular-extension'
+    copy_extension(source/'extension',ordinary,regular)
+    copy_extension(source/'extension',dedicated,manifest)
     info = {'release': VERSION, 'source_commit': commit, 'history_included': False,
             'regular_extension': '1.0.24', 'headless_extension': '1.0.26',
             'headless_first_install_supported': False, 'license_added': False}
@@ -114,7 +154,7 @@ def export(root, output, commit):
     artifacts = output / 'artifacts'
     artifacts.mkdir()
     archive(source, artifacts / ('feishu-poe-bridge-'+VERSION+'-source.zip'), 'feishu-poe-bridge-'+VERSION)
-    archive(source / 'extension', artifacts / 'feishu-poe-bridge-extension-1.0.24.zip', 'extension')
+    archive(ordinary, artifacts / 'feishu-poe-bridge-extension-1.0.24.zip', 'extension')
     archive(dedicated, artifacts / 'feishu-poe-bridge-headless-extension-1.0.26.zip', 'extension')
     return {**info, 'source_directory': str(source), 'artifacts': str(artifacts),
             'source_files': sum(p.is_file() for p in source.rglob('*'))}

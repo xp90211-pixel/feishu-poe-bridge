@@ -24,10 +24,11 @@ from .native_protocol import MAX_FRAME
 FILE_LIMIT = 30_000_000
 FILE_COUNT = 5
 BATCH_LIMIT = FILE_LIMIT * FILE_COUNT
-# The established attachment transport uses these sizes. Do not import its
-# obsolete content profiles, file limits or in-memory batch implementation.
+# Unnegotiated clients retain the legacy size; the daily Host opts into 64KiB.
+# Do not import obsolete content profiles or an in-memory batch implementation.
 CHUNK_BYTES = 16 * 1024
-WIRE_FRAME_LIMIT = 32 * 1024
+MAX_CHUNK_BYTES = 64 * 1024
+WIRE_FRAME_LIMIT = 96 * 1024
 FORMAT = 'attachment_stream_v1'
 _TOKEN = re.compile(r'[0-9a-f]{32}\Z')
 
@@ -395,7 +396,10 @@ class AttachmentStream:
     and end markers before attempting the upstream question.
     """
 
-    def __init__(self, spool: AttachmentSpool, *, binding: TransferBinding):
+    def __init__(self, spool: AttachmentSpool, *, binding: TransferBinding, chunk_bytes=CHUNK_BYTES):
+        if type(chunk_bytes) is not int or chunk_bytes not in (CHUNK_BYTES, MAX_CHUNK_BYTES):
+            raise BridgeError('ATTACHMENT_CHUNK_LIMIT_INVALID')
+        self.chunk_bytes = chunk_bytes
         if not isinstance(spool, AttachmentSpool):
             raise BridgeError('ATTACHMENT_STORAGE_INVALID')
         with spool._lock:
@@ -427,20 +431,21 @@ class AttachmentStream:
             self._reader.close()
             self._reader = None
 
-    def next_frame(self, *, limit=CHUNK_BYTES):
+    def next_frame(self, *, limit=None):
         """Read the next current offset, limited to one bounded file chunk."""
         with self._lock:
             if self.state == 'DONE':
                 return None
             if self.state not in ('NEW', 'SENDING'):
                 raise BridgeError('ATTACHMENT_TRANSFER_CLOSED')
-            if type(limit) is not int or not 1 <= limit <= CHUNK_BYTES:
+            limit = self.chunk_bytes if limit is None else limit
+            if type(limit) is not int or not 1 <= limit <= self.chunk_bytes:
                 raise BridgeError('ATTACHMENT_CHUNK_LIMIT_INVALID')
             try:
                 if self.state == 'NEW':
                     frame = self._frame('begin', binding=asdict(self._spool.binding),
                                         files=[asdict(item) for item in self._files],
-                                        total_bytes=self._spool.total_bytes, chunk_bytes=CHUNK_BYTES)
+                                        total_bytes=self._spool.total_bytes, chunk_bytes=self.chunk_bytes)
                     self.state = 'SENDING'
                     return frame
                 if self._index == len(self._files):

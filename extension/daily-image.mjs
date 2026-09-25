@@ -1,5 +1,6 @@
 // Actual Sunburst answer layout observed 2026-09-23. Inspect only the original
 // assistant body, excluding avatars, question attachments and arbitrary links.
+import {chunkSize,encodeChunk} from './daily-transfer.mjs';
 const sourcePattern = /^https:\/\/pfst\.cf2\.poecdn\.net\/base\/image\/[0-9a-f]{64}\?w=[1-9][0-9]*&h=[1-9][0-9]*&pmaid=[1-9][0-9]*$/u;
 const fail = () => { throw Object.assign(new Error('DAILY_IMAGE_RESULT_UNVERIFIED'), {dailyCode:'DAILY_IMAGE_RESULT_UNVERIFIED'}); };
 const has = (node, prefix) => Array.from(node?.classList ?? []).some(value => value.startsWith(prefix));
@@ -63,7 +64,8 @@ export async function inspectDailyImageLink({inspect,window:win=globalThis}) {
 }
 
 export class DailyImageDownload {
-  constructor({inspect, window: win = globalThis}) {
+  constructor({inspect, window: win = globalThis, chunkBytes}) {
+    this.chunkBytes = chunkSize(chunkBytes);
     this.inspect = inspect; this.win = win; this.state = 'NEW'; this.size = 0;
     this.reader = null; this.controller = null; this.reading = false;
     this.pagehide = () => { void this.abort(); };
@@ -129,17 +131,17 @@ export class DailyImageDownload {
       streamRequire(Number.isSafeInteger(offset) && offset === this.size, 'DAILY_IMAGE_OFFSET_CHANGED');
       this.assertSame();
       if (this.eof) return this.finish();
-      const part = await this.bounded(() => this.reader.read(new Uint8Array(16384)));
+      const part = await this.bounded(() => this.reader.read(new Uint8Array(this.chunkBytes)));
       this.assertSame();
       streamRequire(this.state === 'OPEN' && typeof part.done === 'boolean', 'DAILY_IMAGE_DOWNLOAD_NOT_READY');
       const bytes = part.value;
-      streamRequire(bytes instanceof Uint8Array && bytes.byteLength <= 16384,
+      streamRequire(bytes instanceof Uint8Array && bytes.byteLength <= this.chunkBytes,
         'DAILY_IMAGE_CHUNK_INVALID');
       if (part.done && bytes.byteLength === 0) return this.finish();
       streamRequire(bytes.byteLength > 0 && Number.isSafeInteger(this.size + bytes.byteLength)
         && (this.declared === null || this.size + bytes.byteLength <= this.declared),
       'DAILY_IMAGE_LENGTH_INVALID');
-      const data = this.win.btoa(String.fromCharCode(...bytes));
+      const data = encodeChunk(bytes,value=>this.win.btoa(value));
       this.size += bytes.byteLength;
       // A byte reader may return a final partial view with done=true. Deliver
       // those bytes once; expose EOF only after the caller acknowledges them.

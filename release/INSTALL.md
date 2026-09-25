@@ -23,7 +23,7 @@ SDK 脚本使用锁定的官方 PyPI wheel 和依赖校验；其他平台需另�
 
 在自己已登录 Poe 的 Chrome Profile 中打开 `chrome://extensions/`，开启开发者模式，选择“加载已解压的扩展程序”，加载**源码根目录的 `extension` 文件夹**。记录 Chrome 显示的扩展 ID。解压后的附加扩展 zip 只用于检查同一组件，不要另建重复实例。操作位置参见 [Chrome 官方安装说明](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#load-unpacked)。
 
-打开 Poe，在扩展弹窗展开“本项目自动调试（首次配置）”，点击“允许自动连接 Poe（首次设置）”。核对权限仅覆盖 `https://poe.com/*`；无需启用旧自动调试消费者。在同一 Profile 人工完成登录，关闭 Poe 的跨话题 Memory/个性化记忆；该设置不构成共享账号的隐私隔离。
+打开 Poe，在扩展弹窗点击“首次允许访问 Poe”，核对权限仅覆盖 `https://poe.com/*`。普通安装包只提供日常服务启用、停用和状态入口；历史调试工作流保留在源码及测试中，不随生产扩展包安装。在同一 Profile 人工完成登录，关闭 Poe 的跨话题 Memory/个性化记忆；该设置不构成共享账号的隐私隔离。
 
 以下三个值全部替换为自己的真实值，再执行：
 
@@ -101,7 +101,7 @@ if (-not (Test-Path -LiteralPath '.\.local\models.json')) {
 
 无头 1.0.26 已在一个完成首次配置的专用 Profile 中实测。公开快照不带该机器的 key、扩展 ID、Native 注册、登录资料、探测证明或数据库。历史 `bridge.daily_headless_setup stage/revise/activate` 是已有实例的受控迁移工具，依赖旧安装和真实检查记录；**不适用于全新解压目录**。本版没有通用无头首次安装向导。
 
-rc.3 的发行号与 Chrome 组件版本分开：常规仍为1.0.24、专用仍为1.0.26，不能仅凭版本号判断后台新代码已经生效。已有实例升级前，在网关在线且执行器空闲时，通过既有 `bridge.daily_headless_setup quiesce` 请求正常退出，确认专用进程为0及正常退出后，再 Stop、备份原库和配置，保留未知提交与原媒体。仅替换经核对的组件，保留本地扩展身份、路径和所属 Profile；本版同时包含后台、客户端及静态依赖变更，不能只复制某个页面文件。图片链路要求实际 `daily-image-browser-v3`，准备失败恢复和结果关闭还分别要求 `daily-prebind-cleanup-v1`、`daily-result-close-v1`。磁盘复制不代替真实连接确认。
+rc.4 的发行号与 Chrome 组件版本分开：常规仍为1.0.24、专用仍为1.0.26，不能仅凭版本号判断后台新代码已经生效。已有实例升级前，在网关在线且执行器空闲时，通过既有 `bridge.daily_headless_setup quiesce` 请求正常退出，确认专用进程为0及正常退出后，再 Stop、备份原库和配置，保留未知提交与原媒体。仅替换经核对的组件，保留本地扩展身份、路径和所属 Profile；本版同时包含后台、客户端及静态依赖变更，不能只复制某个页面文件。本版在停止后的备份/组件更新完成后，需运行 `bridge.daily_entry migrate` 为旧日常库安装三个热点索引；该入口先备份且保留原数据。输入下载和输出上传后端必须随新网关重新加载，再按下文resume/Background恢复及核对扩展。新双方协商后Native状态报告 `transfer_chunk_bytes=65536`，旧组件仍16KiB。图片链路要求实际 `daily-image-browser-v3`，准备失败恢复和结果关闭还分别要求 `daily-prebind-cleanup-v1`、`daily-result-close-v1`。磁盘复制不代替真实连接确认。
 
 ### 已有专用实例首次加载维护能力
 
@@ -114,7 +114,20 @@ rc.3 的发行号与 Chrome 组件版本分开：常规仍为1.0.24、专用仍�
 .\scripts\start-daily.ps1 -Mode Status
 ```
 
-resume 只登记原配置和原实例对应的请求，由在线且未暂停的网关核对后启动 Chrome；命令本身不创建后台浏览器。记录恢复请求后再执行 Stop/Disable 会取消未消费请求。必须取得新的同实例 Native 连接、Poe READY，以及 `daily-extension-maintenance-v1` / `daily-maintenance-20260924-v2`，才算新能力生效；版本号和用户口头确认不能替代实际检查。
+resume 只登记原配置和原实例对应的请求，由在线且未暂停的网关核对后启动 Chrome；命令本身不创建后台浏览器。记录恢复请求后再执行 Stop/Disable 会取消未消费请求。必须取得新的同实例 Native 连接、Poe READY，以及 `daily-extension-maintenance-v1` / `daily-transfer-20260925-v1`，才算新能力生效；版本号和用户口头确认不能替代实际检查。
+
+### 用户已正常关窗但仍保留旧READY记录
+
+网关停止并已暂停、原专用实例及子进程均退出、Profile确认为Normal、执行器空闲且没有未决维护时，可显式登记受限恢复：
+
+```powershell
+.\.venv\Scripts\python.exe -B -X utf8 -m bridge.daily_headless_setup recover-closed
+# 仅在上一条成功登记后恢复
+.\scripts\start-daily.ps1 -Mode Background
+.\scripts\start-daily.ps1 -Mode Status
+```
+
+此入口备份数据库，保留旧Native/浏览器记录，由新网关核对并只消费一次意图；不修改Profile字段、不清除未知提交，不替代登录失效或在途任务恢复。正常quiesce后的恢复仍用resume。任何错误先定位，不连续重启。
 
 ### 后续同版本组件的自动重载
 
@@ -123,7 +136,7 @@ resume 只登记原配置和原实例对应的请求，由在线且未暂停的�
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 -m bridge.daily_extension_maintenance prepare
 $bridgeMaintenanceRequest = '本次prepare返回的request_id'
-.\.venv\Scripts\python.exe -X utf8 -m bridge.daily_extension_maintenance reload --request-id $bridgeMaintenanceRequest --expect-build daily-maintenance-20260924-v2
+.\.venv\Scripts\python.exe -X utf8 -m bridge.daily_extension_maintenance reload --request-id $bridgeMaintenanceRequest --expect-build daily-transfer-20260925-v1
 .\.venv\Scripts\python.exe -X utf8 -m bridge.daily_extension_maintenance status
 ```
 

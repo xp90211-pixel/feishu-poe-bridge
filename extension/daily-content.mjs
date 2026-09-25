@@ -25,7 +25,7 @@ export function installDailyContent() {
           return page.resultImage(resultCheckJob,action.slice('result_image_'.length),args);
         if (['result_video_open','result_video_read','result_video_abort'].includes(action)
           && args.task_id===resultCheckJob.task_id)
-          return page.resultVideo(resultCheckJob,action.slice('result_video_'.length),args.offset);
+          return page.resultVideo(resultCheckJob,action.slice('result_video_'.length),args.offset,args.chunk_bytes);
         if (!['video_recheck_close','result_check_close'].includes(action) || args.task_id!==resultCheckJob.task_id)
           return error('DAILY_VIDEO_RECHECK_READ_ONLY');
         return page.recheckClose(resultCheckJob,args.binding);
@@ -85,7 +85,7 @@ export function installDailyContent() {
       if (action==='verify_parameters') return page.verifyParameters(current);
       if (action==='verify_video_close' || action==='verify_result_close') return page.verifyVideoClose(current,args.binding);
       if (action==='video_link') return page.videoLink(current);
-      if (action==='video_open') return page.videoOpen(current);
+      if (action==='video_open') return page.videoOpen(current,args.chunk_bytes);
       if (action==='video_read') return page.videoRead(current,args.offset);
       if (action==='video_abort') return page.videoAbort(current);
       if (action==='cleanup' || action==='link_review_release' && recovery==='link') {

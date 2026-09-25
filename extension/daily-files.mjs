@@ -5,12 +5,13 @@
 // returned Files there. Chrome messaging uses JSON, not transferable Files.
 // A service-worker/document loss is an interruption, never a resumable upload.
 
+import {LEGACY_CHUNK_BYTES,MAX_CHUNK_BYTES} from './daily-transfer.mjs';
 export const DAILY_STREAM_FORMAT = 'attachment_stream_v1';
 export const DAILY_FILE_LIMIT = 30_000_000;
 export const DAILY_FILE_COUNT = 5;
 export const DAILY_BATCH_LIMIT = 150_000_000;
-export const DAILY_CHUNK_BYTES = 16_384;
-export const DAILY_FRAME_LIMIT = 32_768;
+export const DAILY_CHUNK_BYTES = LEGACY_CHUNK_BYTES;
+export const DAILY_FRAME_LIMIT = 98_304;
 
 const bindingKeys = ['app_id', 'tenant_key', 'user_id', 'chat_id',
   'conversation_id', 'conversation_kind', 'batch_id', 'task_id'];
@@ -93,7 +94,7 @@ function frameCopy(value) {
     result.binding = bindingCopy(result.binding);
     result.files = filesCopy(result.files);
   } else if (kind === 'chunk') {
-    require(typeof result.data === 'string' && result.data.length <= 4 * Math.ceil(DAILY_CHUNK_BYTES / 3),
+    require(typeof result.data === 'string' && result.data.length <= 4 * Math.ceil(MAX_CHUNK_BYTES / 3),
       'CHUNK_INVALID');
   }
   for (const [key, field] of Object.entries(result)) {
@@ -105,8 +106,8 @@ function frameCopy(value) {
   require(encoder.encode(JSON.stringify(result)).length <= DAILY_FRAME_LIMIT, 'FRAME_TOO_LARGE');
   return result;
 }
-function decodeChunk(data, count) {
-  require(Number.isSafeInteger(count) && count > 0 && count <= DAILY_CHUNK_BYTES, 'CHUNK_INVALID');
+function decodeChunk(data, count, limit) {
+  require(Number.isSafeInteger(count) && count > 0 && count <= limit, 'CHUNK_INVALID');
   const padding = (3 - count % 3) % 3;
   require(data.length === 4 * Math.ceil(count / 3)
     && !/[^A-Za-z0-9+/]/u.test(data.slice(0, data.length - padding))
@@ -153,7 +154,7 @@ export class BlobFileBackend {
       write(fileId, offset, bytes) {
         const item = entry(fileId);
         require(!item.finished && offset === item.size, 'OFFSET_INVALID');
-        require(bytes instanceof Uint8Array && bytes.length > 0 && bytes.length <= DAILY_CHUNK_BYTES,
+        require(bytes instanceof Uint8Array && bytes.length > 0 && bytes.length <= MAX_CHUNK_BYTES,
           'CHUNK_INVALID');
         require(item.size + bytes.length <= item.metadata.actual_size, 'SIZE_MISMATCH');
         const part = new BlobConstructor([bytes]);
@@ -203,6 +204,7 @@ export class DailyFileReceiver {
   #inFlight = null;
   #cleaning = null;
   #cleanupConfirmed = true;
+  #chunkBytes = LEGACY_CHUNK_BYTES;
 
   constructor({transferId, binding, files, backend = new BlobFileBackend(), check}) {
     require(token(transferId), 'TRANSFER_INVALID');
@@ -271,7 +273,8 @@ export class DailyFileReceiver {
         && frame.files.length === this.#files.length
         && frame.files.every((file, index) => fileKeys.every(key => file[key] === this.#files[index][key])),
       'BINDING_MISMATCH');
-      require(frame.total_bytes === this.#total && frame.chunk_bytes === DAILY_CHUNK_BYTES, 'SIZE_MISMATCH');
+      require(frame.total_bytes === this.#total && [LEGACY_CHUNK_BYTES,MAX_CHUNK_BYTES].includes(frame.chunk_bytes), 'SIZE_MISMATCH');
+      this.#chunkBytes = frame.chunk_bytes;
       this.#state = 'RECEIVING';
       this.#code = 'DAILY_FILES_RECEIVING';
       this.#cleanupConfirmed = false;
@@ -286,7 +289,7 @@ export class DailyFileReceiver {
       if (frame.kind === 'chunk') {
         require(metadata && frame.file_id === metadata.file_id, 'FILE_ORDER_INVALID');
         require(Number.isSafeInteger(frame.offset) && frame.offset === this.#offset, 'OFFSET_INVALID');
-        const bytes = decodeChunk(frame.data, frame.size);
+        const bytes = decodeChunk(frame.data, frame.size, this.#chunkBytes);
         require(this.#offset + bytes.length <= metadata.actual_size, 'SIZE_MISMATCH');
         const written = await this.#sink.write(metadata.file_id, this.#offset, bytes);
         this.#live();

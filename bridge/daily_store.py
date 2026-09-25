@@ -27,6 +27,24 @@ CREATE TABLE IF NOT EXISTS daily_files (
  UNIQUE(app_id,source_message_id,source_index));
 '''
 
+# Additive, opt-in migration; no runtime constructor creates indexes on the
+# live database. These match measured equality probes and preserve rowid FIFO.
+HOT_INDEXES = {
+    'daily_outbox_state': ('outbox', 'state'),
+    'daily_jobs_session': ('daily_jobs', 'session_id'),
+    'daily_files_batch_state': ('daily_files', 'batch_id,state'),
+}
+
+
+def _hot_indexes_present(c):
+    return all(c.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (name,)).fetchone()
+               for name in HOT_INDEXES)
+
+
+def _create_hot_indexes(c):
+    for name, (table, columns) in HOT_INDEXES.items():
+        c.execute(f'CREATE INDEX IF NOT EXISTS {name} ON {table}({columns})')
+
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS daily_sessions (
  id TEXT PRIMARY KEY, scope TEXT NOT NULL, app_id TEXT NOT NULL, tenant_key TEXT NOT NULL,
@@ -104,7 +122,7 @@ def migrate(path, *, backup_directory=None):
         marker = db.execute("SELECT value FROM meta WHERE key='daily_schema'").fetchone()
         if marker:
             require(marker[0] in ('1', '2') and version[0] == '8', 'DAILY_SCHEMA_UNSUPPORTED')
-        if marker and marker[0] == '2':
+        if marker and marker[0] == '2' and _hot_indexes_present(db):
             return None
         require(marker is not None or version[0] != '8', 'DAILY_SCHEMA_UNSUPPORTED')
         require(db.execute('PRAGMA quick_check').fetchall() == [('ok',)], 'DAILY_DATABASE_INVALID')
@@ -115,7 +133,9 @@ def migrate(path, *, backup_directory=None):
             db.backup(copy)
             require(copy.execute('PRAGMA quick_check').fetchall() == [('ok',)], 'DAILY_BACKUP_FAILED')
         try:
-            if marker:
+            if marker and marker[0] == '2':
+                db.execute('BEGIN IMMEDIATE')
+            elif marker:
                 db.execute('BEGIN IMMEDIATE')
                 db.execute('ALTER TABLE daily_files RENAME TO daily_files_v1')
                 db.execute(FILE_SCHEMA)
@@ -132,6 +152,7 @@ def migrate(path, *, backup_directory=None):
             else:
                 db.executescript('BEGIN IMMEDIATE;\n' + SCHEMA)
                 db.execute("INSERT INTO meta(key,value) VALUES('daily_schema','2')")
+            _create_hot_indexes(db)
             # Prevent an older gateway from claiming the new task format.
             db.execute("UPDATE meta SET value='8' WHERE key='schema_version'")
             db.commit()
@@ -376,6 +397,12 @@ class DailyStore(Store):
             return {**dict(row), 'snapshot':snap, 'state':'RUNNING', 'lease':lease, 'lease_until':now + seconds}
 
     def claim_delivery(self):
+        # This is only an empty-queue optimization. The transaction below
+        # reselects and claims atomically, including after competing readers.
+        with closing(self.connect()) as c:
+            if not c.execute("SELECT 1 FROM outbox o JOIN daily_outbox d ON d.id=o.id "
+                             "WHERE o.state='PENDING' LIMIT 1").fetchone():
+                return None
         with self.transaction() as c:
             row = c.execute("SELECT o.*,d.session_id,d.reply_to,d.thread_id,d.reply_in_thread,d.msg_type,d.purpose "
                 "FROM outbox o JOIN daily_outbox d ON d.id=o.id WHERE o.state='PENDING' ORDER BY o.rowid LIMIT 1").fetchone()

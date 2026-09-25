@@ -1,6 +1,6 @@
 {
-  "release": "1.0.26-rc.3",
-  "source_commit": "d694e40c44700363e43d5d605c167d928bd30c11",
+  "release": "1.0.26-rc.4",
+  "source_commit": "0a526c729838e93e6f0034fb63cd0ccb9a3028dd",
   "history_included": false,
   "regular_extension": "1.0.24",
   "headless_extension": "1.0.26",

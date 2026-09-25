@@ -20,16 +20,17 @@ def matches(pattern, value):
 
 def answer_parts(text, limit=12000):
     """Feishu limits bytes; split only at Unicode character boundaries."""
-    part, size = [], 0
-    for character in text:
-        count = len(character.encode('utf-8'))
-        if size + count > limit:
-            yield ''.join(part)
-            part, size = [], 0
-        part.append(character)
-        size += count
-    if part:
-        yield ''.join(part)
+    require(type(limit) is int and limit >= 4, 'DAILY_ANSWER_PART_LIMIT_INVALID')
+    raw = text.encode('utf-8')
+    start = 0
+    while start < len(raw):
+        end = min(start + limit, len(raw))
+        # The first byte after a slice must start a UTF-8 code point. This
+        # preserves the existing greedy partition and deterministic part IDs.
+        while end < len(raw) and raw[end] & 0xc0 == 0x80:
+            end -= 1
+        yield raw[start:end].decode('utf-8')
+        start = end
 
 
 class DailyExecution:

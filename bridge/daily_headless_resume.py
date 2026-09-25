@@ -1,8 +1,9 @@
 """Explicit normal-exit resume, consumed once by the live gateway lifecycle."""
-from contextlib import closing
+from contextlib import closing, ExitStack
 import json
 import os
 from pathlib import Path
+import sqlite3
 import time
 import uuid
 
@@ -24,7 +25,7 @@ def configuration(config):
     return {k: v for k, v in config.items() if k != 'paused'}
 
 
-def stopped(c, config, launch):
+def idle(c):
     # A queue/WAITING_FILE may need this browser to make progress. They are not
     # active execution and cannot be an idle prerequisite for explicit resume.
     # Cutover/quiesce keep their separate, stricter empty-queue boundary.
@@ -42,18 +43,43 @@ def stopped(c, config, launch):
         if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
             require(not c.execute('SELECT 1 FROM ' + table + ' WHERE ' + condition).fetchone(),
                     'DAILY_HEADLESS_RESUME_BUSY')
-    browser, stop = read_health(c), read(c, 'daily_headless_stop')
+def instance(c, config, launch):
+    browser = read_health(c)
     require(launch.get('binding_id') == config['binding_id'] and launch.get('mode') == 'headless'
             and launch.get('state') == 'STARTED' and type(launch.get('pid')) is int and launch['pid'] > 0
             and isinstance(launch.get('process_birth'), str) and launch['process_birth']
             and isinstance(launch.get('launch_id'), str) and launch['launch_id']
-            and browser.get('state') == 'STOP_REQUESTED' and browser.get('shutdown_safe') is True
-            and all(browser.get(k) == v and stop.get(k) == v for k, v in {
+            and all(browser.get(k) == v for k, v in {
                 'binding_id': config['binding_id'], 'launch_id': launch['launch_id'], 'browser_pid': launch['pid']}.items()),
             'DAILY_HEADLESS_RESUME_INSTANCE_CHANGED')
-    require(read(c, 'daily_native').get('state') == 'CLOSED', 'DAILY_HEADLESS_RESUME_NATIVE_CONNECTED')
     require(read(c, 'daily_browser_preference').get('enabled') is not False, 'DAILY_BROWSER_PAUSED_IN_EXTENSION')
+    return browser
+
+
+def stopped(c, config, launch):
+    idle(c)
+    browser, stop = instance(c, config, launch), read(c, 'daily_headless_stop')
+    require(browser.get('state') == 'STOP_REQUESTED' and browser.get('shutdown_safe') is True
+            and all(stop.get(k) == browser[k] for k in ('binding_id', 'launch_id', 'browser_pid')),
+            'DAILY_HEADLESS_RESUME_INSTANCE_CHANGED')
+    require(read(c, 'daily_native').get('state') == 'CLOSED', 'DAILY_HEADLESS_RESUME_NATIVE_CONNECTED')
     return {'configuration': configuration(config), 'launch': launch, 'headless': browser, 'stop': stop}
+
+
+def closed(c, config, launch):
+    """Explicit maintenance only: no fabricated shutdown receipt or task recovery."""
+    idle(c)
+    browser = instance(c, config, launch)
+    native = read(c, 'daily_native')
+    require(browser.get('state') == 'READY', 'DAILY_HEADLESS_RESUME_INSTANCE_CHANGED')
+    require(native.get('state') == 'CLOSED' or
+            (native.get('state') == 'CONNECTED' and type(native.get('heartbeat')) in (int, float)
+             and time.time() - native['heartbeat'] > 30), 'DAILY_HEADLESS_RESUME_NATIVE_CONNECTED')
+    maintenance = read(c, 'daily_extension_maintenance')
+    require(not maintenance or maintenance.get('state') in ('COMPLETE', 'CANCELLED'),
+            'DAILY_HEADLESS_MAINTENANCE_UNRESOLVED')
+    return {'configuration': configuration(config), 'launch': launch, 'headless': browser,
+            'native': native, 'maintenance': maintenance}
 
 
 def record(c, value, decision):
@@ -74,23 +100,42 @@ def cancel(root):
             record(c, {**value, 'state': 'CANCELLED'}, 'cancelled-by-stop-or-disable')
 
 
-def request(root):
+def request(root, *, recover_closed=False):
     """Validate the actual stopped instance and save intent; never launch Chrome."""
     from .daily_startup import settings, read_json
     from .headless_chrome import owned_processes, validate_metadata
     root = Path(root).resolve()
     store = DailyMaintenanceStore(root / '.local/state.sqlite3')
-    with ProcessLock(root / '.local/daily-headless-lifecycle.lock'), ProcessLock(root / '.local/daily-startup-config.lock'):
+    check = closed if recover_closed else stopped
+    with ExitStack() as locks:
+        if recover_closed:
+            for name in ('gateway.lock', 'browser-executor.lock'):
+                locks.enter_context(ProcessLock(root / '.local' / name))
+        for name in ('daily-headless-lifecycle.lock', 'daily-startup-config.lock'):
+            locks.enter_context(ProcessLock(root / '.local' / name))
         config = settings(root)
         require(config and config.get('mode') == 'headless' and config['enabled'], 'DAILY_HEADLESS_NOT_ACTIVE')
         launch = read_json(root / '.local/daily-headless-launch.json')
         with closing(store.connect()) as c:
-            before = stopped(c, config, launch)
+            if recover_closed:
+                require(config['paused'] and read(c, 'daily_gateway').get('state') == 'CLOSED',
+                        'DAILY_HEADLESS_RECOVERY_REQUIRES_STOP')
+            before = check(c, config, launch)
         require(not owned_processes(config, prior_pid=launch['pid']), 'DAILY_HEADLESS_PROFILE_BUSY')
         validate_metadata(root, config)
         require(not owned_processes(config, prior_pid=launch['pid']), 'DAILY_HEADLESS_PROFILE_BUSY')
+        backup = None
+        if recover_closed:
+            with closing(store.connect()) as c:
+                if read(c, KEY).get('state') != 'PREPARED':
+                    backup = root / '.local/backups' / ('before-closed-resume-' + uuid.uuid4().hex + '.sqlite3')
+                    backup.parent.mkdir(parents=True, exist_ok=True)
+                    with closing(sqlite3.connect(backup)) as target:
+                        c.backup(target)
+                        require(target.execute('PRAGMA quick_check').fetchall() == [('ok',)],
+                                'DAILY_HEADLESS_RECOVERY_BACKUP_FAILED')
         with store.transaction() as c:
-            require(stopped(c, config, launch) == before, 'DAILY_HEADLESS_RESUME_INSTANCE_CHANGED')
+            require(check(c, config, launch) == before, 'DAILY_HEADLESS_RESUME_INSTANCE_CHANGED')
             previous = read(c, KEY)
             if previous.get('state') == 'PREPARED':
                 require(previous.get('context') == before, 'DAILY_HEADLESS_RESUME_INSTANCE_CHANGED')
@@ -98,6 +143,9 @@ def request(root):
             require(previous.get('state') != 'CONSUMED' or previous.get('context', {}).get('launch') != launch,
                     'DAILY_HEADLESS_RESUME_ALREADY_CONSUMED')
             value = {'state': 'PREPARED', 'request_id': uuid.uuid4().hex, 'context': before, 'requested_at': time.time()}
+            if recover_closed:
+                value['recovery'] = 'closed-ready-instance'
+                value['backup'] = str(backup)
             record(c, value, 'explicit-normal-exit-resume')
         return {'ok': True, 'code': 'DAILY_HEADLESS_RESUME_REQUESTED', 'request_id': value['request_id']}
 
@@ -115,14 +163,15 @@ def resume(runner, config, launch):
             value = read(c, KEY)
             if value.get('state') != 'PREPARED':
                 return 'DAILY_HEADLESS_PAUSED'
-            require(stopped(c, config, launch) == value.get('context'), 'DAILY_HEADLESS_RESUME_INSTANCE_CHANGED')
+            check = closed if value.get('recovery') == 'closed-ready-instance' else stopped
+            require(check(c, config, launch) == value.get('context'), 'DAILY_HEADLESS_RESUME_INSTANCE_CHANGED')
         require(not runner.owned(config, prior_pid=launch['pid']), 'DAILY_HEADLESS_PROFILE_BUSY')
         runner.validate(runner.root, config)
         require(not runner.owned(config, prior_pid=launch['pid']), 'DAILY_HEADLESS_PROFILE_BUSY')
         if runner.process is not None and runner.process.pid == launch['pid']:
             require(runner.process.poll() == 0, 'DAILY_HEADLESS_EXIT_UNCONFIRMED')
         with runner.store.transaction() as c:
-            require(read(c, KEY) == value and stopped(c, config, launch) == value['context'],
+            require(read(c, KEY) == value and check(c, config, launch) == value['context'],
                     'DAILY_HEADLESS_RESUME_INSTANCE_CHANGED')
             audit = c.execute('SELECT previous_state FROM review_audit WHERE object_type=? AND object_id=? AND decision=?',
                               (KEY, value['request_id'], 'explicit-normal-exit-resume')).fetchall()

@@ -1,4 +1,5 @@
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -12,6 +13,36 @@ spec.loader.exec_module(release)
 
 
 class ReleaseExportTests(unittest.TestCase):
+    def test_both_production_packages_exclude_legacy_workflows_and_include_injected_assets(self):
+        root=Path(__file__).resolve().parents[1]/'extension'
+        ordinary=json.loads((root/'manifest.json').read_text(encoding='utf-8'))
+        dedicated={**ordinary,'background':{'service_worker':'daily-headless-worker.mjs'},
+                   'action':{'default_popup':'daily-headless-popup.html'}}
+        for manifest in (ordinary,dedicated):
+            names=release.extension_files(root,manifest)
+            self.assertIn('daily-page-bundle.js',names)
+            self.assertIn('daily-login-page.mjs',names)
+            self.assertIn('daily-transfer.mjs',names)
+            self.assertFalse(set(names)&{'browser-mock.mjs','poe-client.mjs','poe-text-client.mjs',
+                'attachment-acceptance-client.mjs','extension-dev-control.mjs','poe-video-workflow.mjs'})
+            with tempfile.TemporaryDirectory() as directory:
+                target=Path(directory)/'extension'
+                release.copy_extension(root,target,manifest)
+                self.assertEqual({p.name for p in target.iterdir()},set(names)|{'manifest.json'})
+                self.assertEqual(release.extension_files(target,manifest),names)
+        self.assertNotIn('background.js',release.extension_files(root,dedicated))
+
+    def test_extension_export_rejects_missing_dependency_and_path_escape(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            for name in ('worker.mjs','popup.html','daily-page-bundle.js'):
+                (root/name).write_text('',encoding='utf-8')
+            manifest={'background':{'service_worker':'worker.mjs'},'action':{'default_popup':'popup.html'}}
+            for source in ("import './missing.mjs';", "import '../private.mjs';", "import 'https://example.invalid/remote.mjs';"):
+                (root/'worker.mjs').write_text(source,encoding='utf-8')
+                with self.assertRaisesRegex(ValueError,'DEPENDENCY_INVALID'):
+                    release.extension_files(root,manifest)
+
     def test_repository_export_uses_tracked_source_not_local_files_or_history(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

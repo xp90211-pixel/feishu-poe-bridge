@@ -20,6 +20,28 @@ from bridge.store import Store
 
 
 class DailyNativeTests(unittest.TestCase):
+    def test_transfer_offer_preserves_legacy_until_immediate_authenticated_negotiation(self):
+        self.assertEqual(self.host.chunk_bytes,16384)
+        self.assertEqual(self.call('transfer_configure',chunk_bytes=65536)['chunk_bytes'],65536)
+        with self.assertRaisesRegex(BridgeError,'NEGOTIATION_INVALID'):
+            self.call('transfer_configure',chunk_bytes=65536)
+        self.host.close()
+        self.host=DailyNativeHost(self.root,'chrome-extension://'+'a'*32+'/')
+        self.addCleanup(self.host.close);self.session=None
+        self.assertEqual(self.call('hello')['transfer_capability'],'daily-transfer-64k-v1')
+        self.assertEqual(self.host.chunk_bytes,16384)
+        self.call('ping')
+        with self.assertRaisesRegex(BridgeError,'NEGOTIATION_INVALID'):
+            self.call('transfer_configure',chunk_bytes=65536)
+
+    def test_transfer_negotiation_rejects_invalid_sizes_or_foreign_session_without_change(self):
+        for size in (True,16384,65537,131072,'65536'):
+            with self.assertRaisesRegex(BridgeError,'SIZE_UNSUPPORTED'):
+                self.call('transfer_configure',chunk_bytes=size)
+        with self.assertRaisesRegex(BridgeError,'NEGOTIATION_INVALID'):
+            self.host.respond({'v':15,'seq':2,'session':'foreign','action':'transfer_configure','chunk_bytes':65536})
+        self.assertEqual(self.host.chunk_bytes,16384)
+
     def setUp(self):
         self.f=fixtures.DailyServiceTests()
         self.f.setUp()
@@ -452,7 +474,14 @@ class DailyNativeTests(unittest.TestCase):
             self.call('submitted',**self.bound,permit=permit,chat_url='https://poe.com/chat/Abcdef1234',question_id='message-101')
 
     def test_file_stream_begin_end_then_prepare_and_cleanup(self):
-        first=self.f.message(message_type='file',content=json.dumps({'file_key':'file_a','file_name':'same.weird','file_size':0}))
+        self.exercise_file_stream()
+
+    def test_negotiated_file_stream_uses_64k_in_the_normal_native_path(self):
+        self.call('transfer_configure',chunk_bytes=65536)
+        self.exercise_file_stream(size=70000,chunk_bytes=65536)
+
+    def exercise_file_stream(self, size=0, chunk_bytes=16384):
+        first=self.f.message(message_type='file',content=json.dumps({'file_key':'file_a','file_name':'same.weird','file_size':size}))
         self.f.message('read the files')
         self.f.deliver()
         self.f.service.accept_card(self.f.callback(first['session_id']))
@@ -460,24 +489,28 @@ class DailyNativeTests(unittest.TestCase):
         topic=self.f.row('SELECT * FROM daily_sessions')
         batch=self.f.row('SELECT * FROM daily_batches')
         spool=AttachmentSpool(self.root/'.local/daily-files',binding_for(topic,batch))
-        item=spool.receive(io.BytesIO(b''),name='same.weird',mime='application/x-unknown',declared_size=0)
+        item=spool.receive(io.BytesIO(b'x'*size),name='same.weird',mime='application/x-unknown',declared_size=size)
         with self.f.store.transaction() as c:
-            c.execute("UPDATE daily_files SET state='READY',local_ref=?,size=0,mime=?",(item.file_id,item.mime))
+            c.execute("UPDATE daily_files SET state='READY',local_ref=?,size=?,mime=?",(item.file_id,size,item.mime))
             c.execute('UPDATE daily_batches SET spool_ref=? WHERE id=?',(encoded(spool.reference()),batch['id']))
             self.f.store.queue(c,topic,dict(c.execute('SELECT * FROM daily_batches').fetchone()))
         job=self.call('poll',tab_id=17)['job']
-        self.assertEqual(job['files'][0]['actual_size'],0)
+        self.assertEqual(job['files'][0]['actual_size'],size)
         bound={'task_id':job['task_id'],'document_id':'real-doc-id','tab_id':17}
         reply=self.call('bind',**bound,url=job['target_url'])
         self.assertEqual(reply['binding']['task_id'],job['task_id'])
         with self.assertRaisesRegex(BridgeError,'TRANSFER_INCOMPLETE'):
             self.call('prepared',**bound,parameters=job['parameters'])
-        kinds=[]
+        kinds=[];received=0;largest=0
         while True:
             frame=self.call('frame',task_id=job['task_id'])['frame']
             kinds.append(frame['kind'])
+            if frame['kind']=='begin':self.assertEqual(frame['chunk_bytes'],chunk_bytes)
+            if frame['kind']=='chunk':received+=frame['size'];largest=max(largest,frame['size'])
             if frame['kind']=='end':break
-        self.assertEqual(kinds,['begin','file_end','end'])
+        self.assertEqual(kinds,['begin']+['chunk']*((size+chunk_bytes-1)//chunk_bytes)+['file_end','end'])
+        self.assertEqual(received,size)
+        self.assertEqual(largest,min(size,chunk_bytes))
         self.call('prepared',**bound,parameters=job['parameters'])
         self.call('fail',task_id=job['task_id'],code='POE_UPLOAD_REJECTED')
         self.call('cleaned',**bound,tab_closed=False)

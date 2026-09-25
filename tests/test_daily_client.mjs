@@ -10,10 +10,11 @@ test('hello identifies the updated result-reader implementation',async()=>{
 
 function fixture({file=false,failAt=null,disconnectAt=null,reconnect=false,dirty=null,observeError=false,
   optimistic=false,failState='NEEDS_REVIEW',cleanupError=null,video=false,badVideoAck=null,link=false,linkRecovery=null,
-  headless=false,recheck=null,delayMs=0,networkUntil=0,images=false,imageBrowser=false,prebind=false}={}) {
+  headless=false,recheck=null,delayMs=0,networkUntil=0,images=false,imageBrowser=false,prebind=false,originalDelayMs=0,transferCapability,transferAck=65536}={}) {
   const requests=[],actions=[],trace=[],tabUpdates=[],tabRemovals=[],windowCreates=[],storage={},
     sessionStorage={dailyOwnedTab:{id:7},dailyOwnedWindow:{id:4,tab_id:7}};
   let listener,onDisconnect,now=0,offered=false,frame=0,intents=0,observations=0;
+  const observedAt=[];
   let imageReady=dirty?.result_wait?.state==='DELIVERING',imageCount=0;
   let resultReader={tab_id:8,window_id:9,document_id:'new-read-only-document'},closing=null;
   let loginResult={ok:true,code:'HEADLESS_LOGIN_UI_READY'};
@@ -31,7 +32,8 @@ function fixture({file=false,failAt=null,disconnectAt=null,reconnect=false,dirty
       let values={};
       if(message.action==='hello')values={session:'c'.repeat(32),run_id:'d'.repeat(32),dirty,link_recovery:linkRecovery,
         result_wait_available:true,result_close_available:true,image_browser_available:imageBrowser,prebind_recovery_available:prebind,
-        ...(headless?{headless_required:true}:{})};
+        ...(headless?{headless_required:true}:{}),...(transferCapability===undefined?{}:{transfer_capability:transferCapability})};
+      if(message.action==='transfer_configure')values={chunk_bytes:transferAck};
       if(message.action==='peek')values={work_pending:!offered};
       if(message.action==='login_begin')values={check_id:'9'.repeat(32)};
       if(message.action==='login_report')values={login_ready:message.report.ok===true,shutdown_safe:false};
@@ -112,7 +114,11 @@ function fixture({file=false,failAt=null,disconnectAt=null,reconnect=false,dirty
     if(action==='verify_parameters')return {ok:true,verified:true,parameters:job.parameters};
     if(action==='ready')return {ok:true,ready:true};
     if(action==='verify_video_close'||action==='verify_result_close')return {ok:true,close_safe:true,page_cleanup_verified:false};
-    if(action==='observe')tabs.find(t=>t.id===client.tab).url='https://poe.com/chat/abcdef1234';
+    if(action==='observe'){
+      observedAt.push(now);tabs.find(t=>t.id===client.tab).url='https://poe.com/chat/abcdef1234';
+      if(now<originalDelayMs)return {ok:true,submitted:true,complete:false,
+        chat_url:'https://poe.com/chat/abcdef1234',question_id:'message-100',pending_answer_id:'message-101'};
+    }
     if(action==='observe'&&recheck==='late'&&now<585000)return {ok:true,submitted:false,complete:false};
     if(action==='observe'&&recheck&&!(recheck==='incomplete'&&now>=301000))return {ok:true,submitted:true,complete:false,
       chat_url:'https://poe.com/chat/abcdef1234',question_id:'message-100',pending_answer_id:'message-101',pending_reason:'video_generating'};
@@ -143,7 +149,7 @@ function fixture({file=false,failAt=null,disconnectAt=null,reconnect=false,dirty
         return {tab_id:8,window_id:9,document_id:'new-read-only-document'};},
       prepareRefresh:async()=>{trace.push('reader:refresh-safe');if(!tabs.some(t=>t.id===8))throw new Error('missing reader');},
       async refresh(){this.reader={tab_id:8,window_id:9,document_id:'refreshed-'+now};return this.reader;},
-      inspect:async()=>{trace.push('reader:inspect');
+      inspect:async()=>{trace.push('reader:inspect');observedAt.push(now);
         if(now<networkUntil)throw Object.assign(new Error('offline'),{code:'DAILY_RESULT_NETWORK_UNAVAILABLE'});
         if(now<delayMs||recheck==='incomplete'&&now<301000)return {ok:true,read_only:true,complete:false};
         return {ok:true,read_only:true,complete:true,available:recheck!=='file',binding:{url:'https://poe.com/chat/abcdef1234',question_id:'message-100',answer_id:'message-101'},answer:'correct',url:'https://pfst.cf2.poecdn.net/base/video/synthetic-result',checked_at_ms:Date.now(),
@@ -166,7 +172,7 @@ function fixture({file=false,failAt=null,disconnectAt=null,reconnect=false,dirty
         tabs.push({id:resultReader.tab_id,windowId:resultReader.window_id,url:value.result_wait.binding.url,status:'complete',incognito:false});
     }
   },getClosing:()=>structuredClone(closing),setLinkRecovery:value=>{linkRecovery=value;},
-    setLogin:value=>{loginResult=value;},requests,actions,trace,job,chrome,sessionStorage,tabUpdates,tabRemovals,windowCreates,getNow:()=>now};
+    setLogin:value=>{loginResult=value;},requests,actions,trace,job,chrome,sessionStorage,tabUpdates,tabRemovals,windowCreates,observedAt,getNow:()=>now};
 }
 
 test('failed init uses two empty proofs before releasing, without selecting files or submitting',async()=>{
@@ -481,10 +487,36 @@ test('every model and attachments continue beyond 600 and 1800 seconds with back
     assert.equal(f.actions.filter(a=>a==='submit').length,1);
     assert.equal(f.requests.filter(r=>r.action==='wait_complete').length,1);
     assert.equal(f.requests.filter(r=>r.action==='wait_reader'&&r.event==='create').length,1);
-    assert.ok(f.trace.filter(a=>a==='reader:inspect').length<200);
+    const reads=f.trace.filter(a=>a==='reader:inspect').length;
+    assert.ok(reads>=700&&reads<760); // healthy polling is bounded at five seconds
     assert.ok(f.requests.filter(r=>r.action==='ping').length>1000);
     f.client.disconnect();
   }
+});
+
+test('healthy text image and video completion at 65s is confirmed within six seconds',async()=>{
+  for(const kind of ['text','images','video']){
+    const f=fixture({originalDelayMs:65000,images:kind==='images',video:kind==='video',link:true});
+    await f.client.open();await f.client.step();
+    assert.equal(f.client.completed,1,kind);
+    assert.equal(f.actions.filter(a=>a==='submit').length,1);
+    const complete=f.observedAt.filter(t=>t>=65000);
+    assert.equal(complete.length,3);assert.equal(complete[2]-complete[0],1000);
+    // Video delivery also rechecks its link; measure completion detection,
+    // not subsequent upload/link validation or page cleanup time.
+    assert.ok(complete[2]>=66000&&complete[2]<=71000,`${kind}: ${complete[2]}`);
+    f.client.disconnect();
+  }
+});
+
+test('network backoff reaches 30s then successful reads return to at most 5s',async()=>{
+  const f=fixture({recheck:'network',networkUntil:240000,delayMs:300000});
+  await f.client.open();await f.client.step();
+  const gaps=f.observedAt.slice(1).map((t,i)=>[t,t-f.observedAt[i]]);
+  assert.ok(gaps.some(([t,gap])=>t<240000&&gap>20000));
+  assert.ok(gaps.filter(([t])=>t>275000).every(([,gap])=>gap<=5000));
+  assert.equal(f.client.completed,1);assert.equal(f.actions.filter(a=>a==='submit').length,1);
+  f.client.disconnect();
 });
 
 test('a stale-page video without a usable link streams the original reader result once',async()=>{
@@ -1212,4 +1244,18 @@ test('delayed background preparation remains bounded and preserves intent before
   await g.client.open();await g.client.step();
   assert.equal(g.client.code,'DAILY_PREPARE_TIMEOUT');assert.equal(g.actions.includes('submit'),false);
   assert.equal(g.requests.filter(x=>x.action==='intent').length,0);assert.equal(g.client.running,false);
+});
+
+for(const transferCapability of [undefined,'daily-transfer-64k-v1'])test(`negotiation supports host ${transferCapability??'legacy'} without extra submissions`,async()=>{
+  const f=fixture({transferCapability});await f.client.open();
+  assert.equal(f.client.chunkBytes,transferCapability?65536:16384);
+  assert.equal(f.requests.filter(r=>r.action==='transfer_configure').length,transferCapability?1:0);
+  await f.client.step();assert.equal(f.requests.filter(r=>r.action==='intent').length,1);
+  f.client.disconnect();
+});
+for(const options of [{transferCapability:'future'},{transferCapability:'daily-transfer-64k-v1',transferAck:16384},
+  {transferCapability:'daily-transfer-64k-v1',disconnectAt:'transfer_configure'}])test(`uncertain or incompatible transfer negotiation stops before claim ${JSON.stringify(options)}`,async()=>{
+  const f=fixture(options);await assert.rejects(f.client.open());
+  assert.equal(f.requests.filter(r=>r.action==='poll'||r.action==='intent').length,0);
+  f.client.disconnect();
 });

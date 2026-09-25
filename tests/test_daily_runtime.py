@@ -300,6 +300,43 @@ class DailyRuntimeTests(unittest.TestCase):
         self.f.deliver()
         return results,topic,mid
 
+    def test_blocked_input_download_does_not_block_ready_output_upload(self):
+        self.ready_video_upload()
+        runtime=self.runtime();entered=threading.Event();release=threading.Event();uploaded=threading.Event()
+        def download():
+            entered.set();release.wait(5);return False
+        def upload(source,name):
+            self.assertTrue(entered.wait(3));self.assertEqual(source.read(),b'abc')
+            uploaded.set();return 'file_independent_output'
+        self.upload_video=upload
+        with patch.object(runtime.files,'poll_once',download),patch.object(self,'runtime',return_value=runtime):
+            session=self.connected()
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertTrue(uploaded.wait(3),'output waited for an unrelated input worker')
+                self.assertFalse(release.is_set())
+            finally:release.set()
+            self.settled(session)
+
+    def test_blocked_output_upload_does_not_block_input_worker(self):
+        self.ready_video_upload()
+        runtime=self.runtime();entered=threading.Event();release=threading.Event();input_progress=threading.Event()
+        def upload(source,name):
+            self.assertEqual(source.read(),b'abc');entered.set();release.wait(5)
+            return 'file_independent_input'
+        def download():
+            if entered.is_set():input_progress.set()
+            return False
+        self.upload_video=upload
+        with patch.object(runtime.files,'poll_once',download),patch.object(self,'runtime',return_value=runtime):
+            session=self.connected()
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertTrue(input_progress.wait(3),'input waited for an unrelated output worker')
+                self.assertFalse(release.is_set())
+            finally:release.set()
+            self.settled(session)
+
     @contextmanager
     def unrelated_writer(self,event_mutex=None):
         held,release=threading.Event(),threading.Event();errors=[]

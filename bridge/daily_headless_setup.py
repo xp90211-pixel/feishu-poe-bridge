@@ -224,13 +224,13 @@ def quiesce(root):
 def main():
     import argparse
     parser=argparse.ArgumentParser()
-    parser.add_argument('mode',choices=['stage','revise','activate','quiesce','resume','rollback'])
+    parser.add_argument('mode',choices=['stage','revise','activate','quiesce','resume','recover-closed','rollback'])
     args=parser.parse_args()
     root=Path(__file__).resolve().parent.parent
     try:
-        if args.mode == 'resume':
+        if args.mode in ('resume', 'recover-closed'):
             from .daily_headless_resume import request
-            value = request(root)
+            value = request(root, recover_closed=args.mode == 'recover-closed')
         else:
             value=stage(root) if args.mode=='stage' else revise(root) if args.mode=='revise' else quiesce(root) if args.mode=='quiesce' else cutover(root,rollback=args.mode=='rollback')
         print(json.dumps(value,ensure_ascii=True))

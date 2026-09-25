@@ -40,7 +40,7 @@ function byteStream(size,{readSize=16384}={}) {
   },cancel(){cancelled++;}});
   return {body,stats:()=>({position,cancelled,reads,largest})};
 }
-function downloadFixture({size=40001,length=String(size),body=null,response={},fetcher=null,window={}}={}) {
+function downloadFixture({size=40001,length=String(size),body=null,response={},fetcher=null,window={},chunkBytes}={}) {
   const stream=byteStream(size),media={...MEDIA},calls=[],events=new Map();
   const headers=new Map([['content-type','video/mp4'],['content-length',length]]);
   const reply={status:200,type:'cors',redirected:false,url:SOURCE,headers:{get:key=>headers.get(key)??null},
@@ -48,7 +48,7 @@ function downloadFixture({size=40001,length=String(size),body=null,response={},f
   const win={AbortController,setTimeout,clearTimeout,btoa,
     addEventListener:(name,fn)=>events.set(name,fn),removeEventListener:name=>events.delete(name),
     fetch:async(url,options)=>{calls.push({url,options});return fetcher?fetcher(url,options):reply;},...window};
-  const download=new DailyVideoDownload({inspect:()=>({...media}),window:win});
+  const download=new DailyVideoDownload({inspect:()=>({...media}),window:win,chunkBytes});
   return {download,stream,media,calls,reply,headers,events,win};
 }
 
@@ -352,4 +352,15 @@ test('concurrent reads are refused and aborting an opening fetch cannot revive t
   const g=downloadFixture();await g.download.open();const first=g.download.next(0);
   await assert.rejects(g.download.next(0),/DAILY_VIDEO_DOWNLOAD_NOT_READY/);
   await first;await g.download.abort();
+});
+
+test('64KiB video reads preserve last-byte ACK and exact completion without a size cap',async()=>{
+  const stream=byteStream(131073,{readSize:65536});
+  const f=downloadFixture({size:131073,body:stream.body,chunkBytes:65536});
+  await f.download.open();let size=0;const sizes=[];
+  for(;;){const part=await f.download.next(size);if(part.done)break;
+    sizes.push(part.size-size);size=part.size;assert.ok(part.data.length<=87384);}
+  assert.deepEqual(sizes,[65536,65536,1]);assert.equal(size,131073);
+  assert.equal(stream.stats().largest,65536);assert.equal(f.calls.length,1);
+  await assert.rejects(f.download.open(),{dailyCode:'DAILY_VIDEO_DOWNLOAD_ALREADY_ATTEMPTED'});
 });

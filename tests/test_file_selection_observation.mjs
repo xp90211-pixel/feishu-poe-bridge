@@ -95,9 +95,9 @@ test('marker comparison captures expected values before the storage API can muta
   assert.equal(f.events.length,0);assert.equal(result.observation_consumed,true);clean(f);
 });
 test('popup cannot reuse the original checkbox as confirmation for an additional upload',async()=>{
-  const html=readFileSync(new URL('../extension/popup.html',import.meta.url),'utf8');
-  const script=readFileSync(new URL('../extension/popup.js',import.meta.url),'utf8')
-    .replace("import {readDailyPopupDiagnostics} from './daily-popup-diagnostics.mjs';",'');
+  const html=readFileSync(new URL('./legacy-extension/popup.html',import.meta.url),'utf8');
+  const script=readFileSync(new URL('./legacy-extension/popup.js',import.meta.url),'utf8')
+    .replace("import {readDailyPopupDiagnostics} from '../../extension/daily-popup-diagnostics.mjs';",'');
   const {window}=parseHTML(html),document=window.document,calls=[];
   assert.ok(document.querySelector('script[type="module"][src="popup.js"]'));
   const context=createContext({document,setTimeout,clearTimeout,readDailyPopupDiagnostics,

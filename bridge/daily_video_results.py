@@ -15,7 +15,7 @@ import stat
 import time
 import uuid
 
-from .attachment_stream import CHUNK_BYTES, _linked
+from .attachment_stream import CHUNK_BYTES, MAX_CHUNK_BYTES, _linked
 from .config import valid_identifier
 from .daily_execution import DailyExecution, MESSAGE, TOKEN, matches
 from .daily_store import DailyStore, encoded, require
@@ -362,14 +362,15 @@ class DailyVideoResults:
                 'DAILY_VIDEO_TRANSFER_CHANGED')
         return job, dict(row)
 
-    def append(self, task_id, lease, document_id, tab_id, transfer_id, offset, data):
+    def append(self, task_id, lease, document_id, tab_id, transfer_id, offset, data, *, chunk_bytes=CHUNK_BYTES):
+        require(type(chunk_bytes) is int and chunk_bytes in (CHUNK_BYTES, MAX_CHUNK_BYTES), 'DAILY_VIDEO_CHUNK_INVALID')
         require(type(offset) is int and 0 <= offset <= NATIVE_MAX_EXACT_INTEGER and isinstance(data, str)
-                and 0 < len(data) <= 4 * ((CHUNK_BYTES + 2) // 3), 'DAILY_VIDEO_CHUNK_INVALID')
+                and 0 < len(data) <= 4 * ((chunk_bytes + 2) // 3), 'DAILY_VIDEO_CHUNK_INVALID')
         try:
             chunk = base64.b64decode(data, validate=True)
         except (ValueError, UnicodeError):
             raise BridgeError('DAILY_VIDEO_CHUNK_INVALID') from None
-        require(0 < len(chunk) <= CHUNK_BYTES, 'DAILY_VIDEO_CHUNK_INVALID')
+        require(0 < len(chunk) <= chunk_bytes, 'DAILY_VIDEO_CHUNK_INVALID')
         with self.store.transaction() as c:
             _, row = self._receiving(c, task_id, lease, document_id, tab_id, transfer_id)
             require(row['size'] == offset, 'DAILY_VIDEO_OFFSET_CHANGED')
@@ -467,6 +468,9 @@ class DailyVideoResults:
     def upload_once(self, transport):
         if not self.enabled:
             return
+        with closing(self.store.connect()) as c:
+            if not c.execute("SELECT 1 FROM daily_video_results WHERE state='READY' LIMIT 1").fetchone():
+                return
         with self.store.transaction() as c:
             from .daily_status import stop_requested
             health=c.execute("SELECT value FROM runtime_health WHERE key='daily_gateway'").fetchone()

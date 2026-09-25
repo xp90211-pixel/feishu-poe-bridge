@@ -168,12 +168,16 @@ class DailyFileDownloads:
     def poll_once(self):
         if self.stopped():
             return False
+        query = ("SELECT f.* FROM daily_files f JOIN daily_batches b ON b.id=f.batch_id "
+                 "JOIN daily_sessions s ON s.id=b.session_id WHERE f.state='PENDING' AND b.state='OPEN' "
+                 "AND s.app_id=? AND s.tenant_key=? AND NOT EXISTS(SELECT 1 FROM daily_files active "
+                 "WHERE active.batch_id=b.id AND active.state='DOWNLOADING') ORDER BY f.rowid LIMIT 1")
+        params = (self.service.app_id, self.service.tenant_key)
+        with closing(self.store.connect()) as c:
+            if c.execute(query, params).fetchone() is None:
+                return False
         with self.store.transaction() as c:
-            row = c.execute("SELECT f.* FROM daily_files f JOIN daily_batches b ON b.id=f.batch_id "
-                "JOIN daily_sessions s ON s.id=b.session_id WHERE f.state='PENDING' AND b.state='OPEN' "
-                "AND s.app_id=? AND s.tenant_key=? AND NOT EXISTS(SELECT 1 FROM daily_files active "
-                "WHERE active.batch_id=b.id AND active.state='DOWNLOADING') ORDER BY f.rowid LIMIT 1",
-                (self.service.app_id, self.service.tenant_key)).fetchone()
+            row = c.execute(query, params).fetchone()
             if row is None:
                 return False
             file = dict(row)

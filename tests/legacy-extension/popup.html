@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>飞书 × Poe 本机桥接</title>
+<style>
+body{font:14px system-ui,sans-serif;width:340px;padding:12px;line-height:1.5}
+button{display:block;margin:10px 0;padding:8px;width:100%}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid;padding:8px}
+.result-label{font-weight:600;margin-bottom:0}
+details{margin:12px 0}
+summary{cursor:pointer;font-weight:600}
+h1{font-size:20px}h2{font-size:17px}
+</style></head><body>
+<main>
+<h1>飞书 × Poe 本机桥接</h1>
+<p>日常服务候选版：同企业成员在各自私聊话题提问，共享本机已登录的 Poe 账号和点数。主机与 Chrome 需保持在线；Poe 账号拥有者可查看对话。</p>
+<h2>日常服务</h2>
+<p>启动本机日常网关后启用一次，后续从飞书新建话题、配置模型并发送问题。每题最多5份附件，每份30MB；上传是否接受由Poe决定。</p>
+<p>执行页在独立的最小化 Chrome 窗口运行，不切换工作窗口的标签。需要查看或登录时可从任务栏恢复，完成后手动最小化；执行中请勿关闭。</p>
+<button id="daily-enable">启用日常服务</button>
+<button id="daily-status">查看日常服务状态</button>
+<button id="daily-disable">空闲时停用日常服务</button>
+<pre role="status" aria-live="polite"><code id="daily-result">尚未启用。</code></pre>
+<details><summary>历史联调与开发诊断</summary>
+<p>本机注册需要此扩展 ID：<code id="extension-id"></code></p>
+<p id="loaded-code" role="status">已加载代码：正在检查…</p>
+<button id="attachment-runtime-info">检查已加载代码（不上传）</button>
+<p class="result-label" id="runtime-result-label">代码检查结果</p>
+<pre role="status" aria-live="polite" aria-labelledby="runtime-result-label"><code id="runtime-result">点击上方按钮查看版本详情。</code></pre>
+<h2>本人文字问答</h2>
+<p>先完成本机次数授权并启动文字网关。选中专用的 GPT-5.4-Nano 标签页后连接；保持该页用于桥接，普通文字从飞书发送，<code>/new</code> 开始新话题。</p>
+<p>0.6.1：飞书 <code>/params</code> 查看联网搜索、回答详略和思考强度。<code>/set</code> 保存到下一条问题，发送前设置并回读网页值；<code>/settings</code> 查看上次发送前的回读记录。</p>
+<button id="connect-poe-text">连接本人文字问答</button>
+<button id="poe-text-status">查看文字问答状态</button>
+<button id="stop-poe-text">停止文字问答</button>
+<details><summary>继续尚未提交的文字任务</summary>
+<p>仅在本机核对确认尚未准备和提交时使用；原任务和已用次数保留。</p>
+<button id="resume-poe-text">继续未提交的文字任务</button></details>
+<p class="result-label" id="text-result-label">文字问答结果</p>
+<pre role="status" aria-live="polite" aria-labelledby="text-result-label"><code id="text-result">尚未查询文字状态。</code></pre>
+<details open><summary>已登记的合成附件问答</summary>
+<p>先启动本机附件验收网关，在飞书核对并提交已登记的测试批次。选中空白 GPT-5.4-Nano 页面后执行；只处理这一批文件和问题，可能使用现有 Poe 点数。</p>
+<button id="start-attachment-acceptance" disabled>执行当前合成附件批次（限一次）</button>
+<button id="start-pdf-acceptance" disabled>执行登记的单份 PDF（限一次）</button>
+<button id="start-png-acceptance" disabled>执行登记的单张 PNG（限一次）</button>
+<button id="attachment-acceptance-status">查看附件问答状态</button>
+<p>中断或失败后可查看上次状态；看到待核对时，请勿再次执行。</p>
+<button id="stop-attachment-acceptance">停止当前附件问答</button>
+<p class="result-label" id="attachment-result-label">附件问答结果</p>
+<pre role="status" aria-live="polite" aria-labelledby="attachment-result-label"><code id="attachment-result">点击“查看附件问答状态”读取当前或上次结果。</code></pre>
+<p>状态未知时先核对网页和飞书任务，不会自动重传或重发。常规业务附件仍未开放。</p>
+</details>
+<details><summary>附件准备自检</summary>
+<p>0.6.2：选中 Poe 标签页后运行。使用扩展自带的虚构 TXT 在页面内存中核对文件内容并释放引用；不会选择、上传或发送文件。</p>
+<button id="attachment-page-selftest">运行页面文件自检（不上传）</button>
+<p class="result-label" id="selftest-result-label">附件自检结果</p>
+<pre role="status" aria-live="polite" aria-labelledby="selftest-result-label"><code id="selftest-result">尚未执行。</code></pre>
+</details>
+<details><summary>单次虚构附件联调（会上传）</summary>
+<p>0.6.5：只在 GPT-5.4-Nano 的空白 New chat 执行一次。上传项目里的 attachment-test.txt（109 字节，虚构代号“海星73”），核对卡片后移除草稿，不发送问题。Poe 可能保留已上传副本。</p>
+<label><input id="confirm-selection-observation" type="checkbox">我确认本次上传该虚构文件，并允许程序移除它。</label>
+<button id="start-selection-observation">上传一次并核对、移除（不发送）</button>
+<button id="selection-observation-status">查看这次附件联调结果</button>
+<p class="result-label" id="selection-result-label">单次上传观察结果</p>
+<pre role="status" aria-live="polite" aria-labelledby="selection-result-label"><code id="selection-result">尚未查询。</code></pre>
+<p>本次只能执行一次；刷新扩展也不会重做。结果未知时先查看状态，不要重复上传。</p>
+</details>
+<details><summary>记录核对后的追加测试（会上传）</summary>
+<p>仅用于上次记录校验失败且仍待核对的联调。旧记录会完整保留。确认后另行授权一次：只在空白 Nano 页上传 attachment-test.txt（109 字节、虚构代号“海星73”），核对后移除草稿，不发送问题。Poe 可能保留上传副本。</p>
+<label><input id="confirm-selection-retest" type="checkbox">我知晓旧记录仍待核对，并另行同意上述一次上传与移除。</label>
+<button id="start-selection-retest">核对旧记录并追加测试（限一次）</button>
+<button id="selection-retest-status">查看追加测试结果</button>
+<p class="result-label" id="retest-result-label">追加测试结果</p>
+<pre role="status" aria-live="polite" aria-labelledby="retest-result-label"><code id="retest-result">尚未查询。</code></pre>
+<p>仅提供这一次追加机会，结果未知或失败均不自动重做，不删除旧记录或恢复已用次数。</p>
+</details>
+<details><summary>旧版短题联调与诊断</summary>
+<h2>真实 Poe 测试</h2>
+<p>保留旧版固定短题测试入口。本机该轮测试已完成，请勿重复发题或重置次数。</p>
+<button id="connect-poe-test">连接真实 Poe 测试（限一次）</button>
+<button id="poe-test-status">查看真实 Poe 测试状态</button>
+<button id="stop-poe-test">停止真实 Poe 测试</button>
+<button id="resume-poe-test">继续未提交的测试</button>
+<p class="result-label" id="poe-test-result-label">旧版短题结果</p>
+<pre role="status" aria-live="polite" aria-labelledby="poe-test-result-label"><code id="poe-test-result">尚未查询。</code></pre>
+<p>继续仅用于已核对、尚未填写和提交的问题；保留原任务和次数，不会重发已提交的问题。</p>
+<p>停止后不自动重发；已经提交的问题可能仍会生成回答，请先核对结果。</p>
+<h2>诊断与模拟</h2>
+<button id="ping">测试本机 Native Messaging</button>
+<button id="inspect">诊断当前 Poe 标签页（只读）</button>
+<p class="result-label" id="diagnostic-result-label">本机诊断结果</p>
+<pre role="status" aria-live="polite" aria-labelledby="diagnostic-result-label"><code id="diagnostic-result">尚未查询。</code></pre>
+<button id="connect-browser-mock">连接浏览器 MOCK</button>
+<button id="browser-mock-status">查看浏览器 MOCK 状态</button>
+<button id="stop-browser-mock">停止浏览器 MOCK</button>
+<p class="result-label" id="mock-result-label">浏览器模拟结果</p>
+<pre role="status" aria-live="polite" aria-labelledby="mock-result-label"><code id="mock-result">尚未查询。</code></pre>
+<p>连接前，在本机运行 <code>.\scripts\start-feishu.ps1 -Executor browser_mock</code>。断开后需手动连接，不会自动重发任务。</p>
+</details>
+<details><summary>本项目自动调试（首次配置）</summary>
+<p>启用后，本机项目命令可检查版本、连接本人文字问答和在空闲时重载本扩展。关闭弹窗后仍可使用；每次调试由本机命令开启限时会话。</p>
+<button id="dev-enable">启用本机自动调试</button>
+<button id="dev-poe-permission">允许自动连接 Poe（首次设置）</button>
+<p>Poe 网站权限用于省去每次手点“连接”；仅支持已登录的本人测试环境。启用不会发送问题，也不会增加测试次数。</p>
+<button id="dev-status">查看自动调试状态</button>
+<button id="dev-disable">关闭本机自动调试</button>
+<p>关闭调试连接不停止已经开始的文字问答；需要时使用上方“停止文字问答”。</p>
+<pre role="status" aria-live="polite"><code id="dev-result">默认关闭。首次启用后，本机会显示此 Chrome 扩展实例的编号。</code></pre>
+</details>
+</details>
+</main>
+<script type="module" src="popup.js"></script>
+<script type="module" src="extension-dev-popup.mjs"></script>
+</body></html>

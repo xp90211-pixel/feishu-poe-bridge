@@ -415,11 +415,15 @@ class DailyImageResults:
     def poll_once(self, transport):
         if not self.enabled or self.stopped():
             return
+        query = ("SELECT i.*,r.source_url,r.width,r.height,r.mime,r.size,r.local_ref FROM daily_image_deliveries i "
+                 "JOIN daily_image_results r ON r.task_id=i.task_id AND r.position=i.position "
+                 "JOIN outbox o ON o.id=i.outbox_id WHERE i.state IN ('WAIT_CHECK','WAIT_READ','READY_UPLOAD') "
+                 "AND o.state='WAITING_FILE' AND i.next_check<=? ORDER BY i.created,i.position LIMIT 1")
+        with closing(self.store.connect()) as c:
+            if c.execute(query, (self.clock(),)).fetchone() is None:
+                return
         with self.store.transaction() as c:
-            row = c.execute("SELECT i.*,r.source_url,r.width,r.height,r.mime,r.size,r.local_ref FROM daily_image_deliveries i "
-                            "JOIN daily_image_results r ON r.task_id=i.task_id AND r.position=i.position "
-                            "JOIN outbox o ON o.id=i.outbox_id WHERE i.state IN ('WAIT_CHECK','WAIT_READ','READY_UPLOAD') "
-                            "AND o.state='WAITING_FILE' AND i.next_check<=? ORDER BY i.created,i.position LIMIT 1", (self.clock(),)).fetchone()
+            row = c.execute(query, (self.clock(),)).fetchone()
             if row is None:
                 return
             row = dict(row)
@@ -502,10 +506,10 @@ class DailyImageResults:
             with os.fdopen(fd, 'wb') as output:
                 while not self.stopped():
                     try:
-                        block = response.read(16384)
+                        block = response.read(65536)
                     except OSError as error:
                         raise ConnectionError() from error
-                    require(type(block) is bytes and len(block) <= 16384, 'DAILY_IMAGE_STREAM_INVALID')
+                    require(type(block) is bytes and len(block) <= 65536, 'DAILY_IMAGE_STREAM_INVALID')
                     if not block:
                         break
                     size += len(block)

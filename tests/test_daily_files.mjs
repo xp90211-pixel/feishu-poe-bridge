@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
+import {MAX_CHUNK_BYTES} from '../extension/daily-transfer.mjs';
 import {
   BlobFileBackend, DailyFileReceiver, DAILY_STREAM_FORMAT, DAILY_FILE_LIMIT,
   DAILY_FILE_COUNT, DAILY_BATCH_LIMIT, DAILY_CHUNK_BYTES, DAILY_FRAME_LIMIT,
@@ -27,7 +28,7 @@ function base(f, seq, kind) {
 function* frames(f, {contents, chunkBytes = DAILY_CHUNK_BYTES} = {}) {
   let seq = 0, total = 0;
   yield {...base(f, seq++, 'begin'), binding: structuredClone(f.binding), files: structuredClone(f.files),
-    total_bytes: f.files.reduce((sum, item) => sum + item.actual_size, 0), chunk_bytes: DAILY_CHUNK_BYTES};
+    total_bytes: f.files.reduce((sum, item) => sum + item.actual_size, 0), chunk_bytes: chunkBytes===MAX_CHUNK_BYTES?MAX_CHUNK_BYTES:DAILY_CHUNK_BYTES};
   for (let index = 0; index < f.files.length; index++) {
     const file = f.files[index];
     for (let offset = 0; offset < file.actual_size;) {
@@ -128,7 +129,7 @@ test('30MB plus one and a sixth file are rejected without opening a backend or a
   await r.dispose();
 });
 
-test('five actual 30,000,000-byte files stream to disk with 16KiB writes and no smaller batch limit', async () => {
+for(const chunkBytes of [DAILY_CHUNK_BYTES,MAX_CHUNK_BYTES])test(`five actual 30,000,000-byte files stream to disk with ${chunkBytes} byte writes`, async () => {
   const root = await mkdtemp(join(tmpdir(), 'poe-daily-files-'));
   const handles = new Map(), paths = [], refs = [];
   let maxWrite = 0, actualWritten = 0, writes = 0;
@@ -176,15 +177,15 @@ test('five actual 30,000,000-byte files stream to disk with 16KiB writes and no 
   const r = receiver(f, {backend});
   try {
     let maxFrame = 0;
-    for (const frame of frames(f)) {
+    for (const frame of frames(f,{chunkBytes})) {
       maxFrame = Math.max(maxFrame, Buffer.byteLength(JSON.stringify(frame)));
       await r.accept(frame);
     }
     assert.equal(r.status().ready, true);
     assert.equal(r.status().received_bytes, DAILY_BATCH_LIMIT);
     assert.equal(actualWritten, 150_000_000);
-    assert.equal(maxWrite, 16_384);
-    assert.ok(writes > 9_000);
+    assert.equal(maxWrite, chunkBytes);
+    assert.equal(writes,5*Math.ceil(30_000_000/chunkBytes));
     assert.ok(maxFrame < DAILY_FRAME_LIMIT);
     assert.deepEqual((await r.takeFiles()).map(file => file.size), Array(5).fill(30_000_000));
     for (const reference of refs) assert.equal((await stat(reference.path)).size, 30_000_000);
@@ -479,7 +480,7 @@ test('strict metadata and protocol fields reject incomplete downloads and invali
   await assert.rejects(r.accept(input[0]), code('FRAME_INVALID'));
 });
 
-test('the Python production sender and JS receiver agree for empty, duplicate-name and multi-chunk files', async () => {
+for(const chunkBytes of [DAILY_CHUNK_BYTES,MAX_CHUNK_BYTES])test(`Python and JS agree for empty, duplicate-name and multi-chunk files at ${chunkBytes}`, async () => {
   const project = resolve(fileURLToPath(new URL('..', import.meta.url)));
   const script = `
 from dataclasses import asdict
@@ -490,10 +491,10 @@ from bridge.attachment_stream import AttachmentSpool, AttachmentStream, Transfer
 binding = TransferBinding('app','tenant','user','chat','topic','topic','batch','task')
 with TemporaryDirectory(prefix='poe-daily-interop-') as directory:
     spool = AttachmentSpool(directory, binding)
-    for data, mime in [(b'', ''), (b'first-page\\r\\nsecond-page', 'application/x-unlisted'), (b'x' * 20497, 'video/mp4')]:
+    for data, mime in [(b'', ''), (b'first-page\\r\\nsecond-page', 'application/x-unlisted'), (b'x' * 70001, 'video/mp4')]:
         spool.receive(BytesIO(data), name='../same.unknown', mime=mime, declared_size=len(data))
     spool.freeze()
-    stream = AttachmentStream(spool, binding=binding)
+    stream = AttachmentStream(spool, binding=binding, chunk_bytes=${chunkBytes})
     output = {'transferId': stream.transfer_id, 'binding': asdict(binding), 'files': [asdict(item) for item in spool.files], 'frames': []}
     try:
         while True:
@@ -505,15 +506,25 @@ with TemporaryDirectory(prefix='poe-daily-interop-') as directory:
         if stream.state not in ('DONE','FAILED','CANCELLED'): stream.cancel()
         spool.cleanup()
 `;
-  const result = spawnSync('python', ['-c', script], {cwd: project, encoding: 'utf8', timeout: 15_000, maxBuffer: 100_000});
+  const result = spawnSync('python', ['-c', script], {cwd: project, encoding: 'utf8', timeout: 15_000, maxBuffer: 200_000});
   assert.equal(result.error, undefined);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stderr, '');
   const {frames: input, ...f} = JSON.parse(result.stdout), r = receiver(f);
   await receive(r, input);
   const files = await r.takeFiles();
-  assert.deepEqual(files.map(file => file.size), [0, 23, 20497]);
+  assert.deepEqual(files.map(file => file.size), [0, 23, 70001]);
   assert.equal(await files[1].text(), 'first-page\r\nsecond-page');
-  assert.equal(r.status().received_bytes, 20_520);
+  assert.equal(r.status().received_bytes, 70_024);
   await r.dispose();
+});
+
+test('64KiB frames still reject a 16KiB manifest and interruptions cannot produce Files',async()=>{
+  const f=fixture([70000]),input=frames(f,{chunkBytes:65536}),r=receiver(f);
+  const begin=input.next().value;begin.chunk_bytes=16384;await r.accept(begin);
+  await assert.rejects(r.accept(input.next().value),code('CHUNK_INVALID'));
+  await assert.rejects(r.takeFiles());await r.dispose();
+  const r2=receiver(f),second=frames(f,{chunkBytes:65536});
+  await r2.accept(second.next().value);await r2.accept(second.next().value);await r2.cancel();
+  await assert.rejects(r2.takeFiles());assert.equal(r2.status().cleanup_confirmed,true);
 });
