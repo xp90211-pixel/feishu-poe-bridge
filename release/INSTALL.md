@@ -101,7 +101,7 @@ if (-not (Test-Path -LiteralPath '.\.local\models.json')) {
 
 无头 1.0.26 已在一个完成首次配置的专用 Profile 中实测。公开快照不带该机器的 key、扩展 ID、Native 注册、登录资料、探测证明或数据库。历史 `bridge.daily_headless_setup stage/revise/activate` 是已有实例的受控迁移工具，依赖旧安装和真实检查记录；**不适用于全新解压目录**。本版没有通用无头首次安装向导。
 
-rc.4 的发行号与 Chrome 组件版本分开：常规仍为1.0.24、专用仍为1.0.26，不能仅凭版本号判断后台新代码已经生效。已有实例升级前，在网关在线且执行器空闲时，通过既有 `bridge.daily_headless_setup quiesce` 请求正常退出，确认专用进程为0及正常退出后，再 Stop、备份原库和配置，保留未知提交与原媒体。仅替换经核对的组件，保留本地扩展身份、路径和所属 Profile；本版同时包含后台、客户端及静态依赖变更，不能只复制某个页面文件。本版在停止后的备份/组件更新完成后，需运行 `bridge.daily_entry migrate` 为旧日常库安装三个热点索引；该入口先备份且保留原数据。输入下载和输出上传后端必须随新网关重新加载，再按下文resume/Background恢复及核对扩展。新双方协商后Native状态报告 `transfer_chunk_bytes=65536`，旧组件仍16KiB。图片链路要求实际 `daily-image-browser-v3`，准备失败恢复和结果关闭还分别要求 `daily-prebind-cleanup-v1`、`daily-result-close-v1`。磁盘复制不代替真实连接确认。
+rc.5 的发行号与 Chrome 组件版本分开：常规仍为1.0.24、专用仍为1.0.26，不能仅凭版本号判断后台新代码已经生效。已有实例升级前，在网关在线且执行器空闲时，通过既有 `bridge.daily_headless_setup quiesce` 请求正常退出，确认专用进程为0及正常退出后，再 Stop、备份原库和配置，保留未知提交与原媒体。仅替换经核对的组件，保留本地扩展身份、路径和所属 Profile；本版同时包含后台、客户端及静态依赖变更，不能只复制某个页面文件。本版在停止后的备份/组件更新完成后，需运行 `bridge.daily_entry migrate` 为旧日常库安装三个热点索引；该入口先备份且保留原数据。输入下载和输出上传后端必须随新网关重新加载，再按下文resume/Background恢复及核对扩展。新双方协商后Native状态报告 `transfer_chunk_bytes=65536`，旧组件仍16KiB。图片链路要求实际 `daily-image-browser-v3`，准备失败恢复和结果关闭还分别要求 `daily-prebind-cleanup-v1`、`daily-result-close-v1`。磁盘复制不代替真实连接确认。
 
 ### 已有专用实例首次加载维护能力
 
@@ -114,7 +114,7 @@ rc.4 的发行号与 Chrome 组件版本分开：常规仍为1.0.24、专用仍�
 .\scripts\start-daily.ps1 -Mode Status
 ```
 
-resume 只登记原配置和原实例对应的请求，由在线且未暂停的网关核对后启动 Chrome；命令本身不创建后台浏览器。记录恢复请求后再执行 Stop/Disable 会取消未消费请求。必须取得新的同实例 Native 连接、Poe READY，以及 `daily-extension-maintenance-v1` / `daily-transfer-20260925-v1`，才算新能力生效；版本号和用户口头确认不能替代实际检查。
+resume 只登记原配置和原实例对应的请求，由在线且未暂停的网关核对后启动 Chrome；命令本身不创建后台浏览器。记录恢复请求后再执行 Stop/Disable 会取消未消费请求。必须取得新的同实例 Native 连接、Poe READY，以及 `daily-extension-maintenance-v1` / `daily-maintenance-20260926-v1`，才算新能力生效；版本号和用户口头确认不能替代实际检查。
 
 ### 用户已正常关窗但仍保留旧READY记录
 
@@ -131,21 +131,21 @@ resume 只登记原配置和原实例对应的请求，由在线且未暂停的�
 
 ### 后续同版本组件的自动重载
 
+rc.5 的 Python Host 与扩展须同步更新。旧 worker 尚不会清理问答后遗留的执行窗口；从 rc.4 升级时先按上面的正常退出、停止、备份、后端及扩展更新流程恢复空白实例，再核对新 build。不能先进入维护 hold 后停止网关，也不能把磁盘复制当作实际加载。
+
 只适用于已加载上述能力、空闲且所有浏览器窗口均可确认归属的专用实例。维护不允许任意脚本、URL、Profile 或扩展 ID；改 manifest/权限仍走原显式升级流程。先备份，再准备维护；`prepare` 返回本次唯一 request_id，新收件仍由服务持久保存、浏览器暂不领取。仅在准备成功后替换已审查的组件，并使用对应的实际构建标记：
 
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 -m bridge.daily_extension_maintenance prepare
 $bridgeMaintenanceRequest = '本次prepare返回的request_id'
-.\.venv\Scripts\python.exe -X utf8 -m bridge.daily_extension_maintenance reload --request-id $bridgeMaintenanceRequest --expect-build daily-transfer-20260925-v1
+.\.venv\Scripts\python.exe -X utf8 -m bridge.daily_extension_maintenance finish --request-id $bridgeMaintenanceRequest --expect-build daily-maintenance-20260926-v1 --wait-seconds 60
 .\.venv\Scripts\python.exe -X utf8 -m bridge.daily_extension_maintenance status
 ```
 
-后续 worker 或静态依赖改版时必须同步更新实际构建标记，上例标记仅对应本版。只有新 worker、实际 update 事件、同网关连接及登录检查通过后，才能完成并恢复领取：
+`finish` 仅按同一请求发出一次重载许可，随后观察实际 update、新 worker/build、同实例 Native 和 Poe READY，实时核对后完成维护并恢复领取。已有 ARMED/RELOAD_REQUESTED 不再次发许可；等待超时报告阶段并保留 hold，可针对同一 request/build 继续观察。历史 COMPLETE 回执的 `live_rechecked=false` 不表示本次重新验收。后续组件改版必须更新实际 build 标记。
 
-```powershell
-.\.venv\Scripts\python.exe -X utf8 -m bridge.daily_extension_maintenance complete --request-id $bridgeMaintenanceRequest
-```
+新增清理只允许已核实归属、单一标签、同一文档及空草稿/附件的自有执行窗口；关闭回执不明时仅观察，不再次关闭。update 证明限同次扩展加载，不跨浏览器退出继承。若原 worker 能证明根本未进入 `runtime.reload()`，记录 NOT_CALLED 并保留原意图及 hold，只能显式取消；已经调用或证据未知不能变成“未调用”。
 
-如本次还需正常退出，改为一次 `complete --request-id $bridgeMaintenanceRequest --quiesce`，确认退出/0进程/正常状态后按前节 resume，不能同时执行两种完成方式。`status` 只查看持久记录，历史 VERIFIED 不代表当前在线。重载许可发出后结果不明不得重复 reload；跨网关或原浏览器已退出且缺少更新证明时仍需保留暂停核对，本版没有自动核销此类未知记录的通用流程。维护时真实新文字/附件保存目前只有离线验证。
+如本次完成后还需正常退出，在首次 `finish` 增加 `--quiesce`，确认退出/0进程/正常状态后按前节 resume；不要再执行另一种完成方式。原分步 `reload/status/complete` 接口保留。`status` 只查看持久记录，历史 VERIFIED 不代表当前在线。跨网关或原浏览器已退出且缺少更新证明时仍保留暂停核对，没有自动核销未知记录的通用流程。rc.5 新维护流程和维护期间真实新文字/附件保存尚待实机验证。
 
 已有图片实例也按上述 `migrate-images`→`migrate-image-browser` 顺序检查兼容结构，再合并自己的模型目录，正常恢复服务。不能整目录覆盖 `.local`，不能用源码 zip 重置运行数据或将原未知任务重新排队。新用户先使用常规入口，专用模式的完整引导及真实重登恢复留待后续版本。

@@ -15,13 +15,162 @@ function fixture(){
     storage:{local:area(local),session:area(session)}};
   const client={headless:true,job:null,imageActive:false,runId:run,running:true,loginPaused:false,
     async request(action,fields){requests.push({action,...fields});return {request_id:request,
-      reload_permitted:action==='maintenance_begin',reload_verified:action==='maintenance_observe'};}};
+      cleanup_permitted:action==='maintenance_check',reload_permitted:action==='maintenance_begin',
+      reload_verified:action==='maintenance_observe',not_called:action==='maintenance_not_called'};}};
   const offer={state:'ARMED',request_id:request,previous_worker_id:oldWorker,expected_build:'new-build',
     extension_id:api.runtime.id,gateway_run_id:run};
   return {api,local,session,windows,client,offer,requests,get reloads(){return reloads;},
     old:createMaintenanceRuntime(api,{workerId:oldWorker,build:'old-build'}),
     next:createMaintenanceRuntime(api,{workerId:newWorker,build:'new-build'})};
 }
+
+function ownedIdle(f){
+  f.windows.push({id:9,type:'normal',incognito:false,tabs:[{id:10,windowId:9,
+    url:'https://poe.com/chat/original123',status:'complete',incognito:false}]});
+  Object.assign(f.session,{dailyOwnedWindow:{id:9,tab_id:10},dailyOwnedTab:{id:10}});
+  f.local.dailyTabId=10;
+  f.closed=[];
+  f.api.windows.get=async id=>structuredClone(f.windows.find(w=>w.id===id));
+  f.api.windows.remove=async id=>{f.closed.push(id);f.windows.splice(f.windows.findIndex(w=>w.id===id),1);};
+  f.api.scripting={executeScript:async()=>[{frameId:0,documentId:'original-document',result:true}]};
+  return f;
+}
+
+test('normal question leaves an owned idle window that maintenance closes before one reload',async()=>{
+  const f=ownedIdle(fixture());
+  Object.assign(f.client,{job:{task_id:'test-task',model:{profile:'text'}},tab:10,
+    documentId:'original-document',completed:0,waitFor:async action=>assert.equal(action,'cleanup')});
+  await DailyNativeClient.prototype.deliverObserved.call(f.client,
+    {question_id:'question',answer_id:'answer',answer:'synthetic answer'},'test-permit');
+  assert.equal(f.client.job,null);assert.equal(f.windows.length,2);
+  assert.equal(f.requests.at(-1).action,'cleaned');assert.equal(f.requests.at(-1).tab_closed,false);
+  await f.old.handle(f.client,f.offer);
+  assert.deepEqual(f.closed,[9]);assert.equal(f.reloads,1);
+  assert.deepEqual(f.windows.map(w=>w.id),[7]);
+  assert.equal(f.local.dailyTabId,undefined);assert.equal(f.session.dailyOwnedTab,undefined);
+  assert.equal(f.session.dailyOwnedWindow,undefined);
+  assert.deepEqual(f.requests.map(r=>r.action),['complete','cleaned','maintenance_check','maintenance_begin']);
+});
+
+test('update evidence survives a worker restart but expires on extension or browser restart',async()=>{
+  const f=fixture();await f.old.handle(f.client,f.offer);
+  await f.next.installed({reason:'update'});
+  const restarted=createMaintenanceRuntime(f.api,{workerId:'5'.repeat(32),build:'new-build'});
+  assert.equal((await restarted.hello()).reloaded_request_id,request);
+  assert.equal(await restarted.ready(),true);
+  await restarted.handle(f.client,{...f.offer,state:'RELOAD_REQUESTED',context_matches:true},{opening:true});
+  assert.equal(f.requests.at(-1).maintenance.worker_id,'5'.repeat(32));
+  for(const key of Object.keys(f.session))delete f.session[key];
+  assert.equal((await restarted.hello()).reloaded_request_id,null);
+  assert.equal(f.reloads,1);
+});
+
+test('maintenance never closes foreign, mixed, active, pending or unproved draft windows',async()=>{
+  for(const change of [f=>f.windows.push({id:11,tabs:[]}),f=>f.windows[1].tabs.push({id:11}),
+    f=>f.session.dailyOwnedTab.id=11,f=>delete f.session.dailyOwnedWindow,
+    f=>f.windows[1].incognito=true,f=>f.windows[1].tabs[0].pendingUrl='https://poe.com/',
+    f=>f.windows[1].tabs[0].status='loading',f=>f.session.dailyWindowCreationPending=true,
+    f=>f.client.job={},f=>f.client.imageActive=true,
+    f=>f.api.scripting.executeScript=async()=>[{frameId:0,documentId:'original-document',result:false}],
+    f=>f.api.scripting.executeScript=async()=>[{frameId:0,result:true}]]){
+    const f=ownedIdle(fixture());change(f);
+    await assert.rejects(f.old.handle(f.client,f.offer));
+    assert.deepEqual(f.closed,[]);assert.deepEqual(f.requests,[]);assert.equal(f.reloads,0);
+  }
+});
+
+test('a denied Native cleanup check or changed document/inventory stops before close and intent',async()=>{
+  for(const change of ['denied','lost-ack','foreign-window','moved-tab','document','draft']){
+    const f=ownedIdle(fixture());let proofs=0;
+    f.api.scripting.executeScript=async()=>{
+      proofs++;return [{frameId:0,documentId:proofs>1&&change==='document'?'replaced':'original-document',
+        result:!(proofs>1&&change==='draft')}];
+    };
+    f.client.request=async action=>{
+      assert.equal(action,'maintenance_check');
+      if(change==='lost-ack')throw new Error('ack lost');
+      if(change==='foreign-window')f.windows.push({id:11,tabs:[]});
+      if(change==='moved-tab')f.windows[1].tabs[0].windowId=11;
+      return {request_id:request,cleanup_permitted:change!=='denied'};
+    };
+    await assert.rejects(f.old.handle(f.client,f.offer));
+    assert.deepEqual(f.closed,[]);assert.equal(f.reloads,0);
+  }
+});
+
+test('lost close acknowledgement is observed without repeating the close or losing ownership',async()=>{
+  for(const disappeared of [true,false]){
+    const f=ownedIdle(fixture());let closes=0;
+    f.api.windows.remove=async()=>{closes++;if(disappeared)f.windows.pop();throw new Error('close ack lost');};
+    await assert.rejects(f.old.handle(f.client,f.offer));
+    assert.equal(f.local.dailyTabId,10);assert.equal(f.reloads,0);
+    if(disappeared){await f.old.handle(f.client,f.offer);assert.equal(f.reloads,1);}
+    else await assert.rejects(f.old.handle(f.client,f.offer),/CLOSE_UNCONFIRMED/);
+    assert.equal(closes,1);assert.equal(f.windows[0].tabs[0].url,'about:blank');
+  }
+});
+
+test('the same worker can prove lost permit ACK was never followed by reload, holding until cancel',async()=>{
+  for(const afterPermit of [false,true]){
+    const f=fixture();let notCalled=0;
+    f.client.request=async action=>{
+      if(action==='maintenance_begin'){
+        if(afterPermit){f.windows[0].tabs[0].url='https://poe.com/';return {request_id:request,reload_permitted:true};}
+        throw new Error('permit ack lost');
+      }
+      assert.equal(action,'maintenance_not_called');notCalled++;
+      return {request_id:request,not_called:true};
+    };
+    await assert.rejects(f.old.handle(f.client,f.offer));
+    const pending={...f.offer,state:'RELOAD_REQUESTED',context_matches:true,recovery_required:true};
+    assert.equal(await f.next.handle(f.client,pending),true);assert.equal(notCalled,0);
+    assert.equal(await f.old.handle(f.client,pending),true);assert.equal(notCalled,1);
+    assert.equal(f.local.dailyExtensionMaintenance.state,'NOT_CALLED');
+    await f.old.handle(f.client,{...pending,state:'NOT_CALLED'});assert.equal(notCalled,1);
+    assert.equal(await f.old.handle(f.client,{...pending,state:'CANCELLED',not_called:true}),false);
+    assert.equal(f.local.dailyExtensionMaintenance,undefined);assert.equal(f.reloads,0);
+  }
+});
+
+test('entered runtime.reload is uncertain even when it throws, and cannot be attested as not called',async()=>{
+  const f=fixture();f.api.runtime.reload=()=>{throw new Error('uncertain Chrome response');};
+  await assert.rejects(f.old.handle(f.client,f.offer));
+  await f.old.handle(f.client,{...f.offer,state:'RELOAD_REQUESTED',context_matches:true,recovery_required:true});
+  assert.deepEqual(f.requests.map(r=>r.action),['maintenance_begin']);
+  assert.equal(f.local.dailyExtensionMaintenance.state,'RELOAD_REQUESTED');
+});
+
+test('an in-flight begin cannot race a not-called attestation',async()=>{
+  const f=fixture();let release,started;
+  const reached=new Promise(resolve=>{started=resolve;});
+  f.client.request=async action=>{assert.equal(action,'maintenance_begin');started();
+    return new Promise(resolve=>{release=()=>resolve({request_id:request,reload_permitted:true});});};
+  const first=f.old.handle(f.client,f.offer);await reached;
+  await assert.rejects(f.old.handle(f.client,{...f.offer,state:'RELOAD_REQUESTED',context_matches:true}),/BUSY/);
+  release();await first;assert.equal(f.reloads,1);
+});
+
+test('lost not-called ACK reconciles only the exact audited cancellation receipt',async()=>{
+  const f=fixture();f.local.dailyExtensionMaintenance={state:'RELOAD_REQUESTED',request_id:request,previous_worker_id:oldWorker};
+  f.client.request=async action=>{assert.equal(action,'maintenance_receipt');
+    return {request_id:request,state:'CANCELLED',not_called:true,expected_build:'new-build'};};
+  assert.equal(await f.next.handle(f.client,null),false);
+  assert.equal(f.local.dailyExtensionMaintenance,undefined);assert.equal(f.reloads,0);
+});
+
+test('historical local events and mismatched session evidence cannot create false reload success',async()=>{
+  const f=fixture();await f.old.handle(f.client,f.offer);
+  f.local.dailyExtensionMaintenance.observed={worker_id:newWorker,build:'new-build',reason:'update'};
+  assert.equal((await f.next.hello()).reloaded_request_id,null);
+  await f.next.installed({reason:'update'});
+  const restarted=createMaintenanceRuntime(f.api,{workerId:'5'.repeat(32),build:'new-build'});
+  assert.equal((await restarted.hello()).reloaded_request_id,request);
+  const original=structuredClone(f.session.dailyMaintenanceLoad);
+  for(const change of [{request_id:'f'.repeat(32)},{build:'wrong'},{worker_id:oldWorker},{reason:'startup'}]){
+    f.session.dailyMaintenanceLoad={...original,...change};
+    assert.equal((await restarted.hello()).reloaded_request_id,null);
+  }
+});
 
 test('hold and wrong identity cannot call reload, inspect a page, or send a question',async()=>{
   const f=fixture();

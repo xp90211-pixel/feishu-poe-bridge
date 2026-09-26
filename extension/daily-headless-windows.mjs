@@ -61,6 +61,74 @@ function emptyOwnedDraft(){
   }catch{return false;}
 }
 
+// Maintenance retains the original blank bootstrap. It may close only the
+// session-owned, idle executor after Native rechecks the held request.
+export async function prepareHeadlessReload(api,requestId,permit){
+  const closeKey='dailyMaintenanceWindowClose';
+  const read=async(area,key)=>(await api.storage[area].get(key))[key];
+  const bootstrap=await read('session','dailyHeadlessBootstrap');
+  const owner=await read('session','dailyOwnedWindow'),tabOwner=await read('session','dailyOwnedTab');
+  const saved=await read('local','dailyTabId'),closing=await read('session',closeKey);
+  const windows=await api.windows.getAll({populate:true});
+  const blank=windows.find(w=>w.id===bootstrap?.window_id),blankTab=blank?.tabs?.[0];
+  if(!id(bootstrap?.window_id)||!id(bootstrap.tab_id)||!blankTab||!sole(blank,blankTab)
+    ||blankTab.id!==bootstrap.tab_id||blankTab.url!=='about:blank'
+    ||await read('session','dailyWindowCreationPending'))throw fail('DAILY_MAINTENANCE_BLANK_REQUIRED');
+  const finish=async record=>{
+    const current=await api.windows.getAll({populate:true}),w=current[0],t=w?.tabs?.[0];
+    if(current.length!==1||!t||!sole(w,t)||w.id!==bootstrap.window_id
+      ||t.id!==bootstrap.tab_id||t.url!=='about:blank')throw fail('DAILY_MAINTENANCE_CLOSE_UNCONFIRMED');
+    const tab=await read('local','dailyTabId'),owned=await read('session','dailyOwnedTab');
+    const ownWindow=await read('session','dailyOwnedWindow');
+    if(tab!==undefined&&tab!==record.tab_id||owned&&owned.id!==record.tab_id
+      ||ownWindow&&(ownWindow.id!==record.window_id||ownWindow.tab_id!==record.tab_id))
+      throw fail('DAILY_MAINTENANCE_CLOSE_UNCONFIRMED');
+    await api.storage.local.remove('dailyTabId');
+    await api.storage.session.remove('dailyOwnedTab');
+    await api.storage.session.remove('dailyOwnedWindow');
+    await api.storage.session.set({[closeKey]:{...record,phase:'CLOSED'}});
+  };
+  if(closing?.phase==='CLOSE_REQUESTED'){
+    // A missing remove ACK is resolved only by observing exact disappearance.
+    // Never issue the close again while its original target still exists.
+    if(closing.bootstrap_window_id!==bootstrap.window_id
+      ||closing.bootstrap_tab_id!==bootstrap.tab_id||windows.some(w=>w.id===closing.window_id))
+      throw fail('DAILY_MAINTENANCE_CLOSE_UNCONFIRMED');
+    await finish(closing);return;
+  }
+  if(windows.length===1&&!owner&&!tabOwner&&saved===undefined)return;
+  const w=windows.find(w=>w.id===owner?.id),tab=w?.tabs?.[0];
+  if(windows.length!==2||!id(owner?.id)||owner.id===bootstrap.window_id||!tab||!sole(w,tab)
+    ||!id(owner.tab_id)||tab.id!==owner.tab_id||tab.id!==tabOwner?.id||tab.id!==saved
+    ||tab.status!=='complete'||!/^https:\/\/poe\.com\//.test(tab.url))
+    throw fail('DAILY_MAINTENANCE_BLANK_REQUIRED');
+  const empty=async documentId=>{
+    const result=await api.scripting.executeScript({target:{tabId:tab.id,
+      ...(documentId?{documentIds:[documentId]}:{frameIds:[0]})},world:'ISOLATED',func:emptyOwnedDraft});
+    const proof=result[0];
+    if(result.length!==1||proof.frameId!==0||proof.result!==true||typeof proof.documentId!=='string'
+      ||!proof.documentId||documentId&&proof.documentId!==documentId)
+      throw fail('DAILY_MAINTENANCE_DRAFT_UNCONFIRMED');
+    return proof.documentId;
+  };
+  const documentId=await empty();
+  await permit();
+  const current=await api.windows.getAll({populate:true});
+  // Recheck the complete inventory, not only the window we intend to remove.
+  for(const original of windows){
+    const now=current.find(item=>item.id===original.id),t=now?.tabs?.[0];
+    if(current.length!==windows.length||!t||!sole(now,t)||t.id!==original.tabs[0].id
+      ||t.url!==original.tabs[0].url||now.id===owner.id&&t.status!=='complete')
+      throw fail('DAILY_MAINTENANCE_BLANK_CHANGED');
+  }
+  await empty(documentId);
+  const record={phase:'CLOSE_REQUESTED',request_id:requestId,window_id:owner.id,tab_id:tab.id,
+    bootstrap_window_id:bootstrap.window_id,bootstrap_tab_id:bootstrap.tab_id};
+  await api.storage.session.set({[closeKey]:record});
+  await api.windows.remove(owner.id);
+  await finish(record);
+}
+
 export async function shutdownHeadlessWindows(api,permit){
   const bootstrap=(await api.storage.session.get('dailyHeadlessBootstrap')).dailyHeadlessBootstrap;
   const owner=(await api.storage.session.get('dailyOwnedWindow')).dailyOwnedWindow;

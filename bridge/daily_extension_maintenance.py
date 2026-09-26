@@ -17,7 +17,7 @@ CAPABILITY = 'daily-extension-maintenance-v1'
 KEY = 'daily_extension_maintenance'
 BUILD = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,79}')
 TOKEN = re.compile(r'[0-9a-f]{32}')
-STATES = {'HELD', 'ARMED', 'RELOAD_REQUESTED', 'VERIFIED', 'COMPLETE', 'CANCELLED'}
+STATES = {'HELD', 'ARMED', 'RELOAD_REQUESTED', 'NOT_CALLED', 'VERIFIED', 'COMPLETE', 'CANCELLED'}
 TERMINAL = {'COMPLETE', 'CANCELLED'}
 
 
@@ -99,17 +99,31 @@ def audited(c, value, decision):
     return json.loads(rows[0][0])
 
 
+def uncalled_audit(c, value):
+    confirmed = audited(c, value, 'original-worker-confirmed-not-called')
+    intent = audited(c, value, 'reload-intent')
+    require(confirmed.get('state') == 'NOT_CALLED' and intent.get('state') == 'RELOAD_REQUESTED'
+            and confirmed.get('not_called_worker_id') == confirmed.get('previous_worker_id')
+            and all(intent[k] == confirmed.get(k) for k in intent if k != 'state'),
+            'DAILY_MAINTENANCE_AUDIT_REQUIRED')
+    return confirmed
+
+
 def cancel(c, config, value, request_id, now):
     require(value.get('request_id') == request_id, 'DAILY_MAINTENANCE_REQUEST_CHANGED')
     if value['state'] == 'CANCELLED':
         return value
-    require(value['state'] in ('HELD', 'ARMED'), 'DAILY_MAINTENANCE_CANCEL_NOT_PERMITTED')
+    require(value['state'] in ('HELD', 'ARMED', 'NOT_CALLED'), 'DAILY_MAINTENANCE_CANCEL_NOT_PERMITTED')
     same_configuration(value, config)
     idle(c)
     first = audited(c, value, 'hold-before-deployment')
     require(first.get('state') == 'HELD' and all(first.get(k) == value.get(k) for k in first
-            if k not in ('state', 'expected_build'))
-            and not c.execute('SELECT 1 FROM review_audit WHERE object_type=? AND object_id=? AND decision=?',
+            if k not in ('state', 'expected_build')), 'DAILY_MAINTENANCE_AUDIT_REQUIRED')
+    if value['state'] == 'NOT_CALLED':
+        require(uncalled_audit(c, value) == value,
+                'DAILY_MAINTENANCE_AUDIT_REQUIRED')
+    else:
+        require(not c.execute('SELECT 1 FROM review_audit WHERE object_type=? AND object_id=? AND decision=?',
                               (KEY, request_id, 'reload-intent')).fetchone(), 'DAILY_MAINTENANCE_AUDIT_REQUIRED')
     if value['state'] == 'ARMED':
         require(audited(c, value, 'arm-reload-after-deployment') == value, 'DAILY_MAINTENANCE_AUDIT_REQUIRED')
@@ -128,15 +142,22 @@ def terminal_receipt(c, config, request_id):
     require(value.get('state') in TERMINAL and value.get('request_id') == request_id,
             'DAILY_MAINTENANCE_STATE_INVALID')
     if value['state'] == 'CANCELLED':
-        require(value.get('cancelled_from') in ('HELD', 'ARMED')
-                and not c.execute('SELECT 1 FROM review_audit WHERE object_type=? AND object_id=? AND decision=?',
-                                  (KEY, request_id, 'reload-intent')).fetchone(), 'DAILY_MAINTENANCE_CANCEL_NOT_PERMITTED')
+        if value.get('cancelled_from') == 'NOT_CALLED':
+            confirmed = uncalled_audit(c, value)
+            require(confirmed.get('state') == 'NOT_CALLED'
+                    and all(confirmed[k] == value.get(k) for k in confirmed if k != 'state'),
+                    'DAILY_MAINTENANCE_AUDIT_REQUIRED')
+        else:
+            require(value.get('cancelled_from') in ('HELD', 'ARMED')
+                    and not c.execute('SELECT 1 FROM review_audit WHERE object_type=? AND object_id=? AND decision=?',
+                                      (KEY, request_id, 'reload-intent')).fetchone(), 'DAILY_MAINTENANCE_CANCEL_NOT_PERMITTED')
     else:
         verified = audited(c, value, 'new-worker-update-observed')
         require(verified.get('state') == 'VERIFIED' and all(verified[k] == value.get(k) for k in verified if k != 'state'),
                 'DAILY_MAINTENANCE_AUDIT_REQUIRED')
     same_configuration(value, config)
-    return {'request_id': request_id, 'state': value['state'], 'expected_build': value['expected_build']}
+    return {'request_id': request_id, 'state': value['state'], 'expected_build': value['expected_build'],
+            **({'not_called': True} if value.get('cancelled_from') == 'NOT_CALLED' else {})}
 
 
 def offer(c, gate, run_id, worker):
@@ -155,7 +176,8 @@ def offer(c, gate, run_id, worker):
         recovery = not same or worker['worker_id'] == value['previous_worker_id'] or worker['reloaded_request_id'] != value['request_id']
     result = {key: value[key] for key in ('request_id', 'state', 'expected_build', 'previous_worker_id',
                                         'binding_id', 'extension_id', 'launch_id', 'browser_pid')}
-    return {**result, 'gateway_run_id': run_id, 'context_matches': same, 'recovery_required': recovery}
+    return {**result, 'gateway_run_id': run_id, 'context_matches': same, 'recovery_required': recovery,
+            **({'not_called': True} if value.get('cancelled_from') == 'NOT_CALLED' else {})}
 
 
 def no_pause(c, gate, root, value, run_id):
@@ -174,7 +196,7 @@ def no_pause(c, gate, root, value, run_id):
             'DAILY_MAINTENANCE_PAUSED')
 
 
-def begin(c, gate, run_id, worker, request_id, now, *, root):
+def check(c, gate, run_id, worker, request_id, now, *, root):
     value = read(c)
     offer(c, gate, run_id, worker)
     bound(value, gate.config, gate.context, run_id)
@@ -182,8 +204,32 @@ def begin(c, gate, run_id, worker, request_id, now, *, root):
             and worker['worker_id'] == value['previous_worker_id'], 'DAILY_MAINTENANCE_RELOAD_UNCERTAIN')
     no_pause(c, gate, root, value, run_id)
     idle(c)
+    return {'cleanup_permitted': True, 'request_id': request_id}
+
+
+def begin(c, gate, run_id, worker, request_id, now, *, root):
+    check(c, gate, run_id, worker, request_id, now, root=root)
+    value = read(c)
     record(c, {**value, 'state': 'RELOAD_REQUESTED', 'requested_at': now}, 'reload-intent', now)
     return {'reload_permitted': True, 'request_id': request_id}
+
+
+def not_called(c, gate, run_id, worker, request_id, now, *, root):
+    value = read(c)
+    require(value.get('request_id') == request_id and value.get('state') in ('RELOAD_REQUESTED', 'NOT_CALLED')
+            and worker['worker_id'] == value['previous_worker_id'] and worker['reloaded_request_id'] != request_id,
+            'DAILY_MAINTENANCE_NOT_CALLED_UNCONFIRMED')
+    bound(value, gate.config, gate.context, run_id)
+    no_pause(c, gate, root, value, run_id)
+    idle(c)
+    if value['state'] == 'RELOAD_REQUESTED':
+        require(audited(c, value, 'reload-intent') == value, 'DAILY_MAINTENANCE_AUDIT_REQUIRED')
+        record(c, {**value, 'state': 'NOT_CALLED', 'not_called_worker_id': worker['worker_id'],
+                   'not_called_at': now}, 'original-worker-confirmed-not-called', now)
+    else:
+        require(uncalled_audit(c, value) == value,
+                'DAILY_MAINTENANCE_AUDIT_REQUIRED')
+    return {'not_called': True, 'request_id': request_id}
 
 
 def observe(c, gate, run_id, worker, request_id, now, *, root):
@@ -238,12 +284,17 @@ def verify_process(root, config, launch):
 
 def summary(value):
     return {'ok': True, 'code': 'DAILY_MAINTENANCE_' + (value.get('state') or 'NONE'),
+            'live_rechecked': False,
             'request_id': value.get('request_id'), 'state': value.get('state'),
             'expected_build': value.get('expected_build'),
             'reload_verified': value.get('state') in ('VERIFIED', 'COMPLETE'),
             'normal_exit_verified': False, 'normal_exit_requested': value.get('quiesce_requested', False),
             'maintenance_hold': bool(value and value['state'] not in TERMINAL),
+            'phase': {'HELD': 'DEPLOYMENT_HELD', 'ARMED': 'WAITING_FOR_WORKER',
+                      'RELOAD_REQUESTED': 'UNCERTAIN', 'NOT_CALLED': 'NOT_CALLED',
+                      'VERIFIED': 'VERIFIED_HELD', 'COMPLETE': 'COMPLETE', 'CANCELLED': 'CANCELLED'}.get(value.get('state')),
             'recovery_action': {'HELD': 'cancel', 'ARMED': 'cancel', 'VERIFIED': 'recover-live-original-browser',
+                                'NOT_CALLED': 'cancel-confirmed-not-called',
                                 'RELOAD_REQUESTED': 'original-context-attestation-only'}.get(value.get('state'))}
 
 
@@ -327,23 +378,75 @@ def command(root, mode, *, request_id=None, expected_build=None, quiesce=False, 
                         c.execute("INSERT OR REPLACE INTO runtime_health VALUES('daily_headless_stop',?)", (encoded(stop),))
                         save_health(c, {**browser, 'state': 'STOPPING', 'at': clock()})
                     record(c, value, 'recover-verified-live-worker' if mode == 'recover' else 'release-after-live-verification', clock())
-        return summary(value)
+        return {**summary(value), 'live_rechecked': True}
+
+
+def finish(root, *, request_id, expected_build, wait_seconds=60, quiesce=False,
+           clock=time.time, monotonic=time.monotonic, pause=time.sleep):
+    """Arm once after deployment, observe the same request, then release it live.
+
+    Re-entry only observes ARMED/RELOAD_REQUESTED; it never issues another
+    permit. Stop/login/changed-instance failures retain the maintenance hold.
+    """
+    from .domain import BridgeError
+    require(matches(TOKEN, request_id) and matches(BUILD, expected_build), 'DAILY_MAINTENANCE_REQUEST_CHANGED')
+    require(type(wait_seconds) in (int, float) and 0 <= wait_seconds <= 300,
+            'DAILY_MAINTENANCE_WAIT_INVALID')
+    root = Path(root).resolve()
+    with ProcessLock(root / '.local/daily-extension-maintenance-finish.lock'):
+        deadline = monotonic() + wait_seconds
+        while True:
+            current = command(root, 'status', clock=clock)
+            require(current['request_id'] == request_id
+                    and current['expected_build'] in ((None, expected_build) if current['state'] == 'HELD'
+                                                      else (expected_build,)), 'DAILY_MAINTENANCE_REQUEST_CHANGED')
+            state = current['state']
+            if state == 'HELD':
+                current = command(root, 'reload', request_id=request_id, expected_build=expected_build, clock=clock)
+            elif state == 'VERIFIED':
+                try:
+                    result = command(root, 'complete', request_id=request_id, quiesce=quiesce, clock=clock)
+                    return result
+                except BridgeError as error:
+                    if error.code == 'DAILY_MAINTENANCE_RELOAD_NOT_VERIFIED':
+                        # The original browser may have a later worker. The
+                        # existing audited recovery verifies it independently.
+                        result = command(root, 'recover', request_id=request_id, expected_build=expected_build,
+                                         quiesce=quiesce, clock=clock)
+                        return result
+                    if error.code not in ('DAILY_MAINTENANCE_CONNECTION_NOT_READY', 'DAILY_MAINTENANCE_BROWSER_NOT_READY'):
+                        raise
+            elif state == 'COMPLETE':
+                # Historical completion is not a new live verification.
+                require(current['normal_exit_requested'] is quiesce, 'DAILY_MAINTENANCE_REQUEST_CHANGED')
+                return current
+            elif state in ('CANCELLED', 'NOT_CALLED'):
+                return {**current, 'ok': False}
+            if monotonic() >= deadline:
+                return {**current, 'ok': False, 'code': 'DAILY_MAINTENANCE_WAIT_TIMEOUT', 'live_rechecked': False}
+            pause(min(1, max(0, deadline-monotonic())))
 
 
 def main():
     import argparse
     from .domain import BridgeError
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=['status', 'prepare', 'reload', 'complete', 'cancel', 'recover'])
+    parser.add_argument('mode', choices=['status', 'prepare', 'reload', 'finish', 'complete', 'cancel', 'recover'])
     parser.add_argument('--request-id')
     parser.add_argument('--expect-build')
-    parser.add_argument('--quiesce', action='store_true', help='complete/recover: atomically request the existing normal shutdown')
+    parser.add_argument('--quiesce', action='store_true', help='finish/complete/recover: request the existing normal shutdown')
+    parser.add_argument('--wait-seconds', type=float, default=60, help='finish only: bounded observation, no repeated reload')
     args = parser.parse_args()
     try:
-        result = command(Path(__file__).resolve().parent.parent, args.mode,
-                         request_id=args.request_id, expected_build=args.expect_build, quiesce=args.quiesce)
+        root = Path(__file__).resolve().parent.parent
+        if args.mode == 'finish':
+            result = finish(root, request_id=args.request_id, expected_build=args.expect_build,
+                            quiesce=args.quiesce, wait_seconds=args.wait_seconds)
+        else:
+            result = command(root, args.mode, request_id=args.request_id,
+                             expected_build=args.expect_build, quiesce=args.quiesce)
         print(json.dumps(result))
-        return 0
+        return 0 if result['ok'] else 2
     except Exception as error:
         print(json.dumps({'ok': False, 'code': error.code if isinstance(error, BridgeError)
                           else 'DAILY_MAINTENANCE_FAILED'}))

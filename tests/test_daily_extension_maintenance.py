@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import test_daily_native as fixture
 from test_daily_headless import report
-from bridge.daily_extension_maintenance import CAPABILITY, KEY, command, read, verify_process
+from bridge.daily_extension_maintenance import CAPABILITY, KEY, command, finish, read, verify_process
 from bridge.daily_headless import HeadlessGate, admission
 from bridge.daily_native import DailyNativeHost
 from bridge.daily_startup import write_json
@@ -117,6 +117,159 @@ class MaintenanceTests(unittest.TestCase):
         with closing(self.store.connect()) as c:
             self.assertEqual(c.execute('SELECT COUNT(*) FROM review_audit WHERE object_type=? AND decision=?',
                                        (KEY, 'reload-intent')).fetchone()[0], 1)
+
+    def test_cleanup_permission_is_idle_instance_bound_and_does_not_record_reload_intent(self):
+        token = self.arm()
+        for _ in range(2):
+            self.assertTrue(self.f.call('maintenance_check', request_id=token)['cleanup_permitted'])
+        with closing(self.store.connect()) as c:
+            self.assertIsNone(c.execute('SELECT 1 FROM review_audit WHERE decision=?', ('reload-intent',)).fetchone())
+        with self.assertRaises(BridgeError):
+            self.f.call('maintenance_check', request_id='f'*32)
+        with self.store.transaction() as c:
+            c.execute('UPDATE daily_executor SET clean=0 WHERE id=1')
+        with self.assertRaises(BridgeError):
+            self.f.call('maintenance_check', request_id=token)
+        self.assertEqual(self.saved()['state'], 'ARMED')
+
+    def test_original_worker_not_called_proof_retains_intent_and_hold_until_explicit_cancel(self):
+        token = self.arm()
+        self.f.call('maintenance_begin', request_id=token)
+        original = self.saved()
+        for _ in range(2):
+            self.assertTrue(self.f.call('maintenance_not_called', request_id=token)['not_called'])
+        self.assertEqual(self.saved()['state'], 'NOT_CALLED')
+        self.assertTrue(self.cmd('status')['maintenance_hold'])
+        self.assertEqual(self.saved()['requested_at'], original['requested_at'])
+        self.f.f.start(text='preserved while an uncalled reload awaits cancellation')
+        before = self.f.f.row('SELECT * FROM tasks')
+        with self.assertRaisesRegex(BridgeError, 'MAINTENANCE'):
+            self.f.call('poll', tab_id=17)
+        with self.assertRaises(BridgeError):
+            self.cmd('reload', request_id=token, expected_build='new-build')
+        self.assertEqual(self.cmd('cancel', request_id=token)['state'], 'CANCELLED')
+        receipt = self.f.call('maintenance_receipt', request_id=token)
+        self.assertTrue(receipt['not_called'])
+        self.assertEqual(self.f.f.row('SELECT * FROM tasks'), before)
+        with closing(self.store.connect()) as c:
+            for decision in ('reload-intent', 'original-worker-confirmed-not-called', 'cancel-before-reload'):
+                self.assertEqual(c.execute('SELECT COUNT(*) FROM review_audit WHERE object_id=? AND decision=?',
+                                           (token, decision)).fetchone()[0], 1)
+
+    def test_not_called_cannot_be_inferred_from_a_new_worker_run_or_wrong_request(self):
+        token = self.arm()
+        with self.assertRaises(BridgeError):
+            self.f.call('maintenance_not_called', request_id=token)
+        self.f.call('maintenance_begin', request_id=token)
+        with self.assertRaises(BridgeError):
+            self.f.call('maintenance_not_called', request_id='f'*32)
+        for worker, run in [({**self.worker, 'worker_id': '5'*32}, 'b'*32),
+                            (self.worker, 'e'*32),
+                            ({**self.worker, 'reloaded_request_id': token}, 'b'*32)]:
+            self.connect(worker, run_id=run)
+            with self.assertRaises(BridgeError):
+                self.f.call('maintenance_not_called', request_id=token)
+            self.assertEqual(self.saved()['state'], 'RELOAD_REQUESTED')
+        self.connect({**self.worker, 'reloaded_request_id': 'f'*32})
+        # Proof of an older maintenance does not mean this new request was called.
+        self.assertTrue(self.f.call('maintenance_not_called', request_id=token)['not_called'])
+
+    def test_not_called_requires_intent_audit_and_cancellation_requires_positive_audit(self):
+        token = self.arm()
+        self.f.call('maintenance_begin', request_id=token)
+        with self.store.transaction() as c:
+            intent = c.execute('SELECT * FROM review_audit WHERE object_id=? AND decision=?', (token, 'reload-intent')).fetchone()
+            c.execute('DELETE FROM review_audit WHERE object_id=? AND decision=?', (token, 'reload-intent'))
+        with self.assertRaisesRegex(BridgeError, 'AUDIT_REQUIRED'):
+            self.f.call('maintenance_not_called', request_id=token)
+        with self.store.transaction() as c:
+            columns = ','.join(intent.keys())
+            c.execute('INSERT INTO review_audit('+columns+') VALUES('+','.join('?' for _ in intent)+')', tuple(intent))
+        self.f.call('maintenance_not_called', request_id=token)
+        with self.store.transaction() as c:
+            c.execute('DELETE FROM review_audit WHERE object_id=? AND decision=?',
+                      (token, 'original-worker-confirmed-not-called'))
+        with self.assertRaisesRegex(BridgeError, 'AUDIT_REQUIRED'):
+            self.cmd('cancel', request_id=token)
+        self.assertEqual(self.saved()['state'], 'NOT_CALLED')
+
+    def run_finish(self, token, during_wait=lambda: None, *, wait_seconds=2, expected_build='new-build'):
+        ticks = [0]
+        def pause(seconds):
+            ticks[0] += seconds
+            during_wait()
+        return finish(self.root, request_id=token, expected_build=expected_build, wait_seconds=wait_seconds,
+                      clock=lambda: self.now, monotonic=lambda: ticks[0], pause=pause)
+
+    def test_finish_arms_once_waits_for_new_worker_login_and_completes_the_existing_request(self):
+        token = self.cmd('prepare')['request_id']
+        def update():
+            self.observe(token)
+            self.login()
+        result = self.run_finish(token, update)
+        self.assertEqual(result['state'], 'COMPLETE')
+        self.assertTrue(result['live_rechecked'])
+        self.assertFalse(result['maintenance_hold'])
+        self.assertFalse(self.run_finish(token)['live_rechecked'])
+        with closing(self.store.connect()) as c:
+            for decision in ('arm-reload-after-deployment', 'reload-intent', 'new-worker-update-observed',
+                             'release-after-live-verification'):
+                self.assertEqual(c.execute('SELECT COUNT(*) FROM review_audit WHERE object_id=? AND decision=?',
+                                           (token, decision)).fetchone()[0], 1)
+
+    def test_finish_reentry_never_rearms_or_reloads_an_armed_or_uncertain_request(self):
+        token = self.arm()
+        armed = self.run_finish(token)
+        self.assertFalse(armed['ok'])
+        self.assertEqual(armed['phase'], 'WAITING_FOR_WORKER')
+        self.f.call('maintenance_begin', request_id=token)
+        for _ in range(2):
+            result = self.run_finish(token)
+            self.assertEqual(result['code'], 'DAILY_MAINTENANCE_WAIT_TIMEOUT')
+            self.assertEqual(result['phase'], 'UNCERTAIN')
+            self.assertTrue(result['maintenance_hold'])
+        with closing(self.store.connect()) as c:
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM review_audit WHERE decision=?', ('reload-intent',)).fetchone()[0], 1)
+
+    def test_finish_reports_not_called_and_does_not_release_or_retry_it(self):
+        token = self.arm()
+        self.f.call('maintenance_begin', request_id=token)
+        self.f.call('maintenance_not_called', request_id=token)
+        result = self.run_finish(token)
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['phase'], 'NOT_CALLED')
+        self.assertTrue(result['maintenance_hold'])
+        self.assertFalse(result['reload_verified'])
+
+    def test_finish_keeps_verified_held_until_login_and_recovers_a_later_worker_in_same_browser(self):
+        token = self.arm()
+        self.observe(token)
+        pending = self.run_finish(token, wait_seconds=0)
+        self.assertEqual(pending['phase'], 'VERIFIED_HELD')
+        self.assertTrue(pending['maintenance_hold'])
+        self.connect({**self.worker, 'worker_id': '6'*32, 'build': 'new-build', 'reloaded_request_id': token})
+        self.login()
+        result = self.run_finish(token)
+        self.assertEqual(result['state'], 'COMPLETE')
+        self.assertEqual(self.saved()['completion_mode'], 'recover')
+        self.assertTrue(result['live_rechecked'])
+
+    def test_finish_rejects_changed_request_build_stop_and_cross_run_before_releasing(self):
+        token = self.arm()
+        self.observe(token)
+        self.login()
+        for args in [dict(token='f'*32), dict(token=token, expected_build='different-build')]:
+            with self.assertRaisesRegex(BridgeError, 'REQUEST_CHANGED'):
+                self.run_finish(**args)
+        write_json(self.root / '.local/daily-startup.json', {**self.config, 'paused': True})
+        with self.assertRaisesRegex(BridgeError, 'NOT_ACTIVE'):
+            self.run_finish(token)
+        write_json(self.root / '.local/daily-startup.json', self.config)
+        self.connect({**self.worker, 'worker_id': '4'*32, 'build': 'new-build', 'reloaded_request_id': token}, run_id='e'*32)
+        self.login()
+        with self.assertRaisesRegex(BridgeError, 'INSTANCE_CHANGED'):
+            self.run_finish(token)
+        self.assertEqual(self.saved()['state'], 'VERIFIED')
 
     def test_observation_ack_can_be_read_again_without_another_reload_or_audit(self):
         token = self.arm()
@@ -260,7 +413,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(self.f.call('headless_quiesce')['shutdown_permitted'])
         write_json(self.root / '.local/daily-startup.json', {**self.config, 'enabled': False, 'paused': True})
         self.process_check.reset_mock()
-        self.assertEqual(self.cmd('complete', request_id=token, quiesce=True), result)
+        self.assertEqual(self.cmd('complete', request_id=token, quiesce=True), {**result, 'live_rechecked': False})
         self.process_check.assert_not_called()
         with closing(self.store.connect()) as c:
             self.assertEqual(read(c, 'daily_headless_stop'), stop)
@@ -441,7 +594,8 @@ class MaintenanceTests(unittest.TestCase):
                                       (KEY, 'reload-intent')).fetchone()[0], 1)
         write_json(self.root / '.local/daily-startup.json', {**self.config, 'enabled': False, 'paused': True})
         self.process_check.reset_mock()
-        self.assertEqual(self.cmd('recover', request_id=token, expected_build='new-build', quiesce=True), result)
+        self.assertEqual(self.cmd('recover', request_id=token, expected_build='new-build', quiesce=True),
+                         {**result, 'live_rechecked': False})
         self.process_check.assert_not_called()
         self.assertEqual(self.f.f.row('SELECT * FROM tasks'), before)
 
@@ -513,7 +667,7 @@ class MaintenanceTests(unittest.TestCase):
         for mode in ('cancel', 'recover', 'reload', 'complete'):
             with self.assertRaises(BridgeError):
                 self.cmd(mode, request_id=token, expected_build='new-build')
-        for action in ('maintenance_begin', 'maintenance_observe', 'maintenance_receipt'):
+        for action in ('maintenance_begin', 'maintenance_observe', 'maintenance_receipt', 'maintenance_check', 'maintenance_not_called'):
             with self.assertRaises(BridgeError):
                 self.f.call(action, request_id=token)
         self.assertEqual(self.saved()['state'], 'RELOAD_REQUESTED')

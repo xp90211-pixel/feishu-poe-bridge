@@ -189,6 +189,7 @@ class DailyNativeHost:
                 'peek':set(),'login_begin':set(),'login_report':{'check_id','report'},
                 'headless_shutdown':set(),'headless_quiesce':set(),'ping':set(),'stop':set(),
                 'maintenance_begin':{'request_id'},'maintenance_observe':{'request_id'},
+                'maintenance_check':{'request_id'},'maintenance_not_called':{'request_id'},
                 'maintenance_receipt':{'request_id'}}
         action=obj.get('action')
         require(type(action) is str and action in extras,'DAILY_NATIVE_ACTION_INVALID')
@@ -322,6 +323,7 @@ class DailyNativeHost:
             with closing(self.store.connect()) as c:
                 require(not blocked(c) or action in ('peek','login_begin','login_report','headless_shutdown',
                         'headless_quiesce','maintenance_begin','maintenance_observe','maintenance_receipt',
+                        'maintenance_check','maintenance_not_called',
                         'ping','stop'), 'DAILY_EXTENSION_MAINTENANCE')
             if self.image_transfer:
                 require(action.startswith('image_') and action!='image_poll' or action=='ping', 'DAILY_IMAGE_READ_ONLY')
@@ -382,14 +384,16 @@ class DailyNativeHost:
                         'DAILY_MAINTENANCE_CAPABILITY_REQUIRED')
                 with closing(self.store.connect()) as c:
                     reply=terminal_receipt(c,self.headless_gate.config,obj['request_id'])
-            elif action in ('maintenance_begin','maintenance_observe'):
-                from .daily_extension_maintenance import begin, observe, validate_worker
+            elif action in ('maintenance_begin','maintenance_observe','maintenance_check','maintenance_not_called'):
+                from .daily_extension_maintenance import begin, observe, check, not_called, validate_worker
                 require(self.headless_gate is not None and self.job is None and self.dirty() is None,
                         'DAILY_EXECUTOR_CLEANUP_REQUIRED')
                 validate_worker(self.maintenance_worker)
                 worker=obj.get('maintenance',self.maintenance_worker)
                 with self.store.transaction() as c:
-                    reply=(begin if action=='maintenance_begin' else observe)(c,self.headless_gate,self.run_id,
+                    handler={'maintenance_begin':begin,'maintenance_observe':observe,
+                             'maintenance_check':check,'maintenance_not_called':not_called}[action]
+                    reply=handler(c,self.headless_gate,self.run_id,
                         worker,obj['request_id'],self.clock(),root=self.root)
                 self.maintenance_worker=worker
             elif action in ('peek','login_begin','login_report','headless_shutdown','headless_quiesce'):
