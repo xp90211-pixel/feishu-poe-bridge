@@ -194,7 +194,11 @@ class DailyNativeTests(unittest.TestCase):
 
     def test_verified_model_parameters_roundtrip_and_mismatch_blocks_intent(self):
         self.f.use_current_catalog()
-        for mid, key in [('Claude-Fable-5.1','show_reasoning'), ('Gemini-3.8-Flash','thinking_level')]:
+        from bridge.daily_model_support import CAPABILITY
+        self.host.close(); self.health(models_capability=CAPABILITY)
+        self.host=DailyNativeHost(self.root,'chrome-extension://'+'a'*32+'/')
+        self.addCleanup(self.host.close); self.session=None; self.call('hello',models_capability=CAPABILITY)
+        for mid, key in [('Claude-Opus-5.5','show_reasoning'), ('Gemini-4-Argon','thinking_level'), ('Muse-Wonder-1.0','reasoning_effort')]:
             sid=self.f.message('synthetic parameter check')['session_id']; self.f.deliver()
             self.f.select_model(sid,mid)
             self.assertEqual(self.f.service.accept_card(self.f.callback(sid))['toast']['type'],'success')
@@ -233,13 +237,14 @@ class DailyNativeTests(unittest.TestCase):
         job=self.call('poll',tab_id=17)['job']
         self.assertEqual(job['model']['id'],'Grok-4.7')
 
-    def test_three_text_models_execute_without_image_migration_but_require_live_handshake(self):
+    def test_text_models_execute_without_image_migration_but_require_live_handshake(self):
         from bridge.daily_model_support import CAPABILITY,require_ready
         self.f.use_current_catalog();self.host.close();self.health(models_capability=CAPABILITY)
         self.host=DailyNativeHost(self.root,'chrome-extension://'+'a'*32+'/')
         self.addCleanup(self.host.close);self.session=None;self.call('hello',models_capability=CAPABILITY)
         self.assertFalse(self.host.image_results.enabled)
-        for i,mid in enumerate(('Grok-4.7','GPT-6-Astra','Claude-Opus-5.5')):
+        for i,mid in enumerate(('Grok-4.7','GPT-6-Astra','Claude-Opus-5.5',
+                               'Gemini-4-Argon','Muse-Wonder-1.0')):
             user='user-'+str(i);sid=self.f.message('only synthetic text',user=user)['session_id'];self.f.deliver()
             callback=self.f.callback(sid,'model',operator=user);callback['event']['action']['option']=mid
             self.assertEqual(self.f.service.accept_card(callback)['toast']['type'],'success')
@@ -261,6 +266,24 @@ class DailyNativeTests(unittest.TestCase):
             with self.assertRaisesRegex(BridgeError,'IMAGE_MIGRATION_REQUIRED'):
                 require_ready(c,{'id':'GPT-Image-2.5-Sunburst','profile':'sunburst-image-v1'},live=True)
         self.assertIsNone(self.f.row("SELECT 1 FROM meta WHERE key LIKE 'daily_image%_schema'"))
+
+    def test_previous_worker_can_connect_for_maintenance_but_cannot_claim_new_models(self):
+        from bridge.daily_model_support import CAPABILITY,PREVIOUS_CAPABILITY,require_ready
+        self.f.use_current_catalog();self.host.close();self.health(models_capability=CAPABILITY)
+        self.host=DailyNativeHost(self.root,'chrome-extension://'+'a'*32+'/')
+        self.addCleanup(self.host.close);self.session=None
+        self.assertIsNone(self.call('hello',models_capability=PREVIOUS_CAPABILITY)['models_capability'])
+        for i,mid in enumerate(('Gemini-4-Argon','Muse-Wonder-1.0','Claude-Opus-5.5')):
+            user='new-'+str(i);sid=self.f.message('new model waiting for worker',user=user)['session_id'];self.f.deliver()
+            choose=self.f.callback(sid,'model',operator=user);choose['event']['action']['option']=mid
+            self.assertEqual(self.f.service.accept_card(choose)['toast']['type'],'success')
+            self.assertEqual(self.f.service.accept_card(self.f.callback(sid,operator=user))['toast']['type'],'success');self.f.deliver()
+            self.assertIsNone(self.call('poll',tab_id=17)['job'])
+            with self.f.store.connect() as c,self.assertRaisesRegex(BridgeError,'MODEL_CAPABILITY_NOT_READY'):
+                require_ready(c,self.f.catalog.get(mid),live=True)
+        self.assertEqual(self.f.row("SELECT COUNT(*) n FROM tasks WHERE state='QUEUED'")['n'],3)
+        self.f.start('nano-user')
+        self.assertEqual(self.call('poll',tab_id=17)['job']['model']['id'],'GPT-5.4-Nano')
 
     def test_unmigrated_legacy_image_queue_cannot_block_new_text_model(self):
         from bridge.daily_model_support import CAPABILITY
@@ -285,6 +308,33 @@ class DailyNativeTests(unittest.TestCase):
         job=self.call('poll',tab_id=17)['job']
         self.assertEqual(job['model']['id'],'GPT-6-Astra')
         self.assertEqual(self.f.store.task(old['id'])['state'],'QUEUED')
+
+    def test_sunburst26_requires_new_worker_and_claims_its_frozen_complexity(self):
+        from bridge.daily_catalog import DailyCatalog
+        from bridge.daily_image_results import migrate_image_results
+        from bridge.daily_model_support import CAPABILITY,PREVIOUS_CAPABILITY,IMAGE_MODEL
+        self.host.close();migrate_image_results(self.root)
+        entries=json.loads(Path('config/models.example.json').read_text())
+        image=dict(next(m for m in entries if m['id']==IMAGE_MODEL),enabled=True)
+        self.f.catalog=DailyCatalog([image]);self.f.service.catalog=self.f.catalog
+        topic=self.f.start(text='one synthetic image')
+        original=self.f.row('SELECT * FROM tasks')
+        self.health(models_capability=CAPABILITY)
+        self.host=DailyNativeHost(self.root,'chrome-extension://'+'a'*32+'/')
+        self.addCleanup(self.host.close);self.session=None
+        self.call('hello',models_capability=PREVIOUS_CAPABILITY)
+        self.assertIsNone(self.call('poll',tab_id=17)['job'])
+        self.assertEqual(self.f.row('SELECT * FROM tasks'),original)
+        with self.f.store.connect() as c:
+            self.assertIsNone(self.f.store.next_eligible(c,allow_images=False))
+        self.host.close()
+        self.host=DailyNativeHost(self.root,'chrome-extension://'+'a'*32+'/')
+        self.addCleanup(self.host.close);self.session=None
+        self.call('hello',models_capability=CAPABILITY)
+        job=self.call('poll',tab_id=17)['job']
+        self.assertEqual(job['model']['id'],IMAGE_MODEL)
+        self.assertEqual(job['parameters'],{'aspect_ratio':'1024x1024','quality':'low','complexity':'low'})
+        self.assertEqual(job['session_id'],topic['id'])
 
     def test_dirty_reconnect_reports_exact_terminal_state_without_repeating_failure_receipt(self):
         self.claim()

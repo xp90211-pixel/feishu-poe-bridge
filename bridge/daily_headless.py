@@ -119,7 +119,9 @@ class HeadlessGate:
         manual = report['code'] in ('HEADLESS_LOGIN_REQUIRED', 'HEADLESS_LOGIN_CHALLENGE')
         safe = report['window_closed'] and 'cleanup_code' not in report
         self.record(c, 'LOGIN_REQUIRED' if manual and safe else 'REVIEW_REQUIRED',
-                    code=report['code'], shutdown_safe=bool(manual and safe))
+                    code=report['code'], shutdown_safe=bool(manual and safe),
+                    check={key: report[key] for key in ('poe_visited', 'window_closed',
+                           'document_id', 'observations', 'cleanup_code') if key in report})
         return {'login_ready': False, 'shutdown_safe': bool(manual and safe)}
 
     def claim(self, c, store, *, allow_video, allow_video_references):

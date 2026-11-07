@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -25,7 +26,7 @@ MAX_WORKER_RESTARTS = 5
 MAX_SUPERVISOR_RESTARTS = 3
 ACTIVE_LAUNCH_CODES = {'DAILY_LISTENER_ONLINE', 'DAILY_LISTENER_CONNECTING', 'DAILY_LISTENER_STARTING',
     'DAILY_LISTENER_RECONNECT_WAIT', 'DAILY_GATEWAY_OWNED_WAITING', 'DAILY_STOP_WAITING_FOR_IDLE',
-    'DAILY_SUPERVISOR_RECONNECT_WAIT'}
+    'DAILY_SUPERVISOR_RECONNECT_WAIT', 'DAILY_DATABASE_BUSY_WAITING', 'DAILY_WORKER_OWNED_WAITING'}
 
 
 def read_json(path, limit=16384):
@@ -250,14 +251,30 @@ def status(root):
             'profile': config['profile'] if config else None}
 
 
-def log_code(root, code):
+def log_code(root, code, *, error=None):
     code = code if isinstance(code, str) and re.fullmatch(r'[A-Z][A-Z0-9_]{0,95}', code) else 'DAILY_BACKGROUND_OUTPUT_SUPPRESSED'
     path = Path(root) / '.local/daily-startup.log'
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() and path.stat().st_size > 1024 * 1024:
         os.replace(path, path.with_suffix('.previous.log'))
+    record = {'at': time.time(), 'code': code}
+    if error is not None:
+        # Trace locations are enough to diagnose background failures. Never
+        # persist exception messages, source lines, frame locals or SDK data.
+        record['exception_type'] = type(error).__name__
+        if isinstance(error, sqlite3.Error):
+            value = getattr(error, 'sqlite_errorcode', None)
+            if type(value) is int:
+                record['sqlite_errorcode'] = value
+        frames, tb = [], error.__traceback__
+        while tb is not None:
+            frame = tb.tb_frame.f_code
+            frames.append({'file': Path(frame.co_filename).name,
+                           'function': frame.co_name, 'line': tb.tb_lineno})
+            tb = tb.tb_next
+        record['frames'] = frames[-20:]
     with path.open('a', encoding='utf-8') as stream:
-        stream.write(json.dumps({'at': time.time(), 'code': code}) + '\n')
+        stream.write(json.dumps(record) + '\n')
 
 
 class CodeStream(io.TextIOBase):
@@ -377,19 +394,24 @@ def start_background(root):
 
 def worker(root, result_path, *, worker_id=None):
     code, retry = 'DAILY_SERVICE_CLOSED', False
+    failure = None
     try:
         from .daily_entry import run_daily
         from .daily_credentials import read_secret
-        final = run_daily(root, read_secret(root), worker_id=worker_id)
+        # Cover cold SDK imports as well as the gateway lifetime. A supervisor
+        # can exit before the gateway has acquired its own lock/identity.
+        with ProcessLock(Path(root) / '.local/daily-worker.lock'):
+            final = run_daily(root, read_secret(root), worker_id=worker_id)
         if final and final.get('state') == 'FAILED':
             code = final.get('code', 'DAILY_BACKGROUND_FAILED')
     except BridgeError as error:
         code = error.code
-    except Exception:
+    except Exception as error:
         code = 'DAILY_BACKGROUND_FAILED'
+        failure = error
     retry = code in RETRYABLE_WORKER_CODES
     write_json(result_path, {'code': code, 'retry': retry, **({'worker_id': worker_id} if worker_id else {})})
-    log_code(root, code)
+    log_code(root, code, error=failure)
     return code
 
 
@@ -401,6 +423,24 @@ def supervise(root, *, manual=False, wait=time.sleep, popen=spawn):
     observed_worker = None
     supervisor_attempt, supervisor_retry_at = 0, 0
     result = root / '.local/daily-launcher-worker.json'
+    database_waiting = False
+    def observe():
+        nonlocal database_waiting
+        try:
+            with closing(store.connect()) as c:
+                value = availability(c), gateway_identity(c)
+        except sqlite3.OperationalError as error:
+            number = getattr(error, 'sqlite_errorcode', None)
+            if type(number) is not int or number & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            # Keep the same child and launcher lock. Retrying an observation
+            # does not authorize starting a second worker or replaying work.
+            if not database_waiting:
+                log_code(root, 'DAILY_DATABASE_BUSY_WAITING', error=error)
+            database_waiting = True
+            return None
+        database_waiting = False
+        return value
     def record(code):
         pid = getattr(child, 'pid', None)
         write_json(root / '.local/daily-launcher-state.json', {
@@ -444,9 +484,12 @@ def supervise(root, *, manual=False, wait=time.sleep, popen=spawn):
                 running_child = child is not None and child.poll() is None
                 retained = False
                 if running_child or observed_worker:
-                    with closing(store.connect()) as c:
-                        health = availability(c)
-                        identity = gateway_identity(c)
+                    observed = observe()
+                    if observed is None:
+                        record('DAILY_DATABASE_BUSY_WAITING')
+                        wait(2)
+                        continue
+                    health, identity = observed
                     if running_child and identity.get('launcher_worker_id') == worker_id:
                         observed_worker = known_worker({'contract': 3, 'observed_worker': identity})
                     retained = (observed_worker is not None and identity == observed_worker
@@ -473,9 +516,12 @@ def supervise(root, *, manual=False, wait=time.sleep, popen=spawn):
                     record('DAILY_SUPERVISOR_RECONNECT_WAIT')
                     wait(2)
                     continue
-                with closing(store.connect()) as c:
-                    health = availability(c)
-                    identity = gateway_identity(c)
+                observed = observe()
+                if observed is None:
+                    record('DAILY_DATABASE_BUSY_WAITING')
+                    wait(2)
+                    continue
+                health, identity = observed
                 if child is not None and child.poll() is not None:
                     try:
                         outcome = read_json(result)
@@ -510,6 +556,14 @@ def supervise(root, *, manual=False, wait=time.sleep, popen=spawn):
                     else:
                         healthy_since = None
                 elif child is None and time.monotonic() >= next_try:
+                    try:
+                        with ProcessLock(root / '.local/daily-worker.lock'):
+                            pass
+                    except BridgeError as error:
+                        if error.code != 'GATEWAY_ALREADY_RUNNING': raise
+                        record('DAILY_WORKER_OWNED_WAITING')
+                        wait(2)
+                        continue
                     # This launcher cannot erase another live gateway's state.
                     try:
                         with ProcessLock(root / '.local/gateway.lock'):
@@ -545,7 +599,7 @@ def login_main(root, argv=None):
     except BridgeError as error:
         log_code(root, error.code)
         return 0 if error.code == 'GATEWAY_ALREADY_RUNNING' else 2
-    except Exception:
-        log_code(root, 'DAILY_LOGIN_FAILED')
+    except Exception as error:
+        log_code(root, 'DAILY_LOGIN_FAILED', error=error)
         return 2
     return 0 if final in ('DAILY_SERVICE_CLOSED', 'DAILY_AUTOSTART_PAUSED') else 2

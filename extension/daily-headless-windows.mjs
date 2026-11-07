@@ -9,6 +9,15 @@ export async function rememberHeadlessBootstrap(api){
   if(prior)return prior;
   const windows=await api.windows.getAll({populate:true});
   const tab=windows[0]?.tabs?.[0];
+  // The worker may run before Chrome has committed its explicit launch tab.
+  // Recheck only an empty inventory or the sole, still-loading blank tab;
+  // never adopt an extra window, a real page or an uncertain navigation.
+  const first=windows[0];
+  const pending=windows.length===0||windows.length===1&&id(first.id)&&first.type==='normal'&&!first.incognito
+    &&(first.tabs?.length===0||first.tabs?.length===1&&id(tab?.id)&&tab.windowId===first.id&&!tab.incognito
+      &&(!tab.url||tab.url==='about:blank')&&(!tab.pendingUrl||tab.pendingUrl==='about:blank')
+      &&(tab.status==='loading'||tab.pendingUrl==='about:blank'));
+  if(pending)throw fail('DAILY_HEADLESS_BOOTSTRAP_PENDING');
   if(windows.length!==1||!id(tab?.id)||!sole(windows[0],tab)||tab.url!=='about:blank')
     throw fail('DAILY_HEADLESS_BOOTSTRAP_UNCONFIRMED');
   const saved={window_id:windows[0].id,tab_id:tab.id};

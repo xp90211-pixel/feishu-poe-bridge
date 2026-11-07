@@ -113,6 +113,9 @@ class DailyExecution:
             job = self.bound(c,task_id,lease,{'PREPARED'})
             from .daily_video_results import is_video, require_generation_ready, needs_reference_capability, REFERENCE_CAPABILITY
             snapshot = json.loads(job['snapshot'])
+            if snapshot.get('seedance_draft'):
+                from .daily_seedance_drafts import assert_final_binding
+                assert_final_binding(c,job,self.store.topic(c,job['session_id'],job['scope']),snapshot)
             from .daily_model_support import require_ready
             require_ready(c, snapshot['model'], live=True, now=self.clock())
             if is_video(snapshot):

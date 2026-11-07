@@ -64,6 +64,7 @@ try {
             $DailyContract['Settings/'+$DailyProperty] = ([bool]$DailyDefinition.Settings.$DailyProperty).ToString().ToLowerInvariant()
         }
         $DailyContract['Settings/AllowStartOnDemand'] = ([bool]$DailyDefinition.Settings.AllowDemandStart).ToString().ToLowerInvariant()
+        $DailyContract['Settings/Priority'] = ([int]$DailyDefinition.Settings.Priority).ToString()
         $DailyResult.contract = $DailyContract
         $DailyResult.enabled = [bool]$DailyTask.Enabled
         $DailyResult.task_xml = $DailyTask.Xml

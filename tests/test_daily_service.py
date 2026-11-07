@@ -215,6 +215,13 @@ class DailyServiceTests(unittest.TestCase):
                          {'web_search':False,'verbosity':'high','reasoning_effort':'low'})
         self.assertEqual(self.row('SELECT COUNT(*) AS n FROM tasks')['n'],1)
 
+        with closing(self.store.connect()) as c:
+            topic=dict(c.execute('SELECT * FROM daily_sessions').fetchone())
+            card=dict(c.execute('SELECT * FROM daily_cards WHERE session_id=? ORDER BY rowid DESC',(topic['id'],)).fetchone())
+            view=json.dumps(self.service.render(c,topic,card),ensure_ascii=False)
+        self.assertNotIn('使用新配置开始新话题',view)
+        self.assertIn('回到机器人主聊天发送',view)
+
     def test_other_card_operator_and_wrong_chat_rejected(self):
         result = self.message('private')
         self.deliver()
@@ -444,18 +451,22 @@ class DailyServiceTests(unittest.TestCase):
 
     def test_new_model_card_parameters_freeze_per_topic_and_followup(self):
         self.use_current_catalog()
-        for mid in ('Claude-Fable-5.1', 'Gemini-3.8-Flash', 'Grok-4.6', 'muse-spark-1-1'):
+        for mid in ('Claude-Fable-5.1', 'Claude-Opus-5.5', 'Gemini-4-Argon', 'Muse-Wonder-1.0'):
             with self.subTest(mid=mid):
                 sid = self.message('synthetic question')['session_id']; self.deliver()
                 card = self.select_model(sid, mid)
                 expected = self.catalog.defaults(mid)
-                if mid == 'Claude-Fable-5.1': expected.update(show_reasoning=True, reasoning_effort='max')
-                if mid == 'Gemini-3.8-Flash': expected['thinking_level'] = 'high'
+                if mid.startswith('Claude-'): expected.update(show_reasoning=False, reasoning_effort='max')
+                if mid == 'Gemini-4-Argon': expected['thinking_level'] = 'high'
+                if mid == 'Muse-Wonder-1.0': self.assertIn('最低', json.dumps(card, ensure_ascii=False))
                 fields = []
                 for element in card['card']['data']['elements']:
                     if element['tag'] == 'form': fields = element['elements'][:-1]
-                self.assertEqual({x['name'] for x in fields}, set(expected))
-                start = self.callback(sid, form={k:json.dumps(v) for k,v in expected.items()})
+                visible = {k for k,spec in self.catalog.get(mid)['parameters'].items() if not spec.get('hidden')}
+                self.assertEqual({x['name'] for x in fields}, visible)
+                if mid.startswith('Claude-'):
+                    self.assertNotIn('显示思考', json.dumps(card, ensure_ascii=False))
+                start = self.callback(sid, form={k:json.dumps(v) for k,v in expected.items() if k in visible})
                 frozen = self.service.accept_card(start)
                 self.assertEqual(frozen['toast']['type'], 'success'); self.deliver()
                 snapshot = json.loads(self.row('SELECT snapshot FROM tasks t JOIN daily_jobs j ON j.task_id=t.id WHERE j.session_id=?', (sid,))['snapshot'])
@@ -469,7 +480,7 @@ class DailyServiceTests(unittest.TestCase):
                 self.assertEqual(second['model'], snapshot['model']); self.assertEqual(second['parameters'], expected)
 
     def test_upgraded_old_draft_requires_explicit_refresh_preserving_batch_and_rejecting_old_nonce(self):
-        mid = 'Grok-4.6'
+        mid = 'Grok-4.7'
         old = {'id':mid,'url':'https://poe.com/'+mid,'profile':'candidate','enabled':True,'parameters':{}}
         self.catalog = DailyCatalog([old]); self.service.catalog = self.catalog
         sid = self.message('keep this question')['session_id']
@@ -490,7 +501,7 @@ class DailyServiceTests(unittest.TestCase):
         self.assertEqual(reply['toast']['type'], 'success')
         current = self.row('SELECT * FROM daily_sessions WHERE id=?', (sid,))
         self.assertEqual(current['state'], 'DRAFT'); self.assertEqual(current['revision'], before_topic['revision']+1)
-        self.assertEqual(json.loads(current['model'])['profile'], 'grok-v1')
+        self.assertEqual(json.loads(current['model'])['profile'], 'grok-47-v1')
         self.assertEqual(self.row('SELECT * FROM daily_batches WHERE session_id=?', (sid,)), before_batch)
         self.assertEqual(self.row('SELECT * FROM daily_files WHERE id=?', (before_file['id'],)), before_file)
         for payload in (old_start, old_refresh): self.assertEqual(self.service.accept_card(payload)['toast']['type'], 'error')
@@ -509,6 +520,71 @@ class DailyServiceTests(unittest.TestCase):
         self.assertEqual(json.loads(followup['snapshot'])['parameters'], {})
         self.assertEqual(json.loads(followup['snapshot'])['model']['profile'], 'candidate')
 
+    def test_retired_drafts_keep_question_and_files_but_cannot_start_or_refresh(self):
+        entries=json.loads((Path(__file__).resolve().parents[1]/'config/models.example.json').read_text())
+        for i,mid in enumerate(('Gemini-3.8-Flash','Grok-4.6','muse-spark-1-1','GPT-Image-2.5-Sunburst',
+                                'Gemini-Omni-1.1-Flash','Claude-Sonnet-5.5')):
+            user='retired-'+str(i)
+            with self.subTest(mid=mid):
+                old=dict(next(m for m in entries if m['id']==mid),enabled=True)
+                self.catalog=DailyCatalog([old]);self.service.catalog=self.catalog
+                sid=self.message('keep retired draft',user=user)['session_id']
+                self.message(user=user,message_type='file',content=json.dumps({'file_key':'resource','file_name':'keep.bin'}));self.deliver()
+                topic=self.row('SELECT * FROM daily_sessions WHERE id=?',(sid,))
+                batch=self.row('SELECT * FROM daily_batches WHERE session_id=?',(sid,))
+                file=self.row('SELECT * FROM daily_files WHERE batch_id=?',(batch['id'],))
+                self.use_current_catalog()
+                reply=self.service.accept_card(self.callback(sid,operator=user))
+                self.assertEqual(reply['toast']['type'],'error');self.assertIn('已下架',reply['toast']['content'])
+                data=reply['card']['data']
+                selector=next(a for e in data['elements'] if e['tag']=='action' for a in e['actions'] if a['tag']=='select_static')
+                self.assertNotIn('initial_option',selector)
+                self.assertNotIn(mid,[o['value'] for o in selector['options']])
+                self.assertNotIn('刷新本模型设置',json.dumps(data,ensure_ascii=False))
+                self.assertEqual(self.service.accept_card(self.callback(sid,'refresh_model',operator=user))['toast']['type'],'error')
+                self.assertEqual(self.row('SELECT * FROM daily_sessions WHERE id=?',(sid,)),topic)
+                self.assertEqual(self.row('SELECT * FROM daily_batches WHERE id=?',(batch['id'],)),batch)
+                self.assertEqual(self.row('SELECT * FROM daily_files WHERE id=?',(file['id'],)),file)
+                self.assertEqual(self.row('SELECT COUNT(*) n FROM tasks')['n'],0)
+                choose=self.callback(sid,'model',operator=user);choose['event']['action']['option']='Gemini-4-Argon'
+                self.assertEqual(self.service.accept_card(choose)['toast']['type'],'success')
+                self.assertEqual(self.row('SELECT * FROM daily_batches WHERE id=?',(batch['id'],)),batch)
+                self.assertEqual(self.row('SELECT * FROM daily_files WHERE id=?',(file['id'],)),file)
+
+    def test_retired_personal_default_requires_explicit_review_and_stale_selection_is_rejected(self):
+        self.use_current_catalog()
+        for i,mid in enumerate(('Gemini-3.8-Flash','Grok-4.6','muse-spark-1-1','GPT-Image-2.5-Sunburst',
+                                'Gemini-Omni-1.1-Flash','Claude-Sonnet-5.5')):
+            user='retired-'+str(i)
+            scope=Scope('app','tenant',user,'chat-'+user).key()
+            with self.store.transaction() as c:
+                c.execute('INSERT INTO daily_defaults(scope,model,parameters) VALUES(?,?,?)',(scope,mid,'{}'))
+            sid=self.message('do not silently substitute',user=user)['session_id'];self.deliver()
+            topic=self.row('SELECT * FROM daily_sessions WHERE id=?',(sid,))
+            self.assertIn('重新选择',json.loads(topic['model'])['configuration_notice'])
+            self.assertEqual(self.service.accept_card(self.callback(sid,operator=user))['toast']['type'],'error')
+            choose=self.callback(sid,'model',operator=user);choose['event']['action']['option']=mid
+            self.assertEqual(self.service.accept_card(choose)['toast']['type'],'error')
+            self.assertEqual(self.row('SELECT COUNT(*) n FROM tasks')['n'],0)
+            self.assertEqual(self.row('SELECT model FROM daily_defaults WHERE scope=?',(scope,))['model'],mid)
+
+    def test_retired_muse_topic_preserves_parameters_and_queued_snapshot(self):
+        self.use_current_catalog()
+        model=dict(self.catalog.entries['muse-spark-1-1'],enabled=True)
+        self.catalog=DailyCatalog([model]); self.service.catalog=self.catalog
+        topic=self.start()
+        original=self.row('SELECT * FROM tasks')
+        snapshot=json.loads(original['snapshot'])
+        self.use_current_catalog()
+        self.assertEqual(self.service.accept_card(self.callback(topic['id'],'default'))['toast']['type'],'error')
+        self.message('continue original Muse topic',thread_id=topic['thread_id'])
+        self.assertEqual(self.row('SELECT * FROM tasks WHERE id=?',(original['id'],)),original)
+        followup=json.loads(self.row('SELECT snapshot FROM tasks ORDER BY rowid DESC LIMIT 1')['snapshot'])
+        self.assertEqual(followup['model'],snapshot['model'])
+        self.assertEqual(followup['parameters'],snapshot['parameters'])
+        self.assertEqual(followup['model']['id'],'muse-spark-1-1')
+        self.assertEqual(followup['model']['profile'],'muse-v1')
+
     def test_obsolete_personal_default_keeps_model_but_requires_review(self):
         self.use_current_catalog()
         scope = Scope('app','tenant','alice','chat-alice').key()
@@ -521,8 +597,60 @@ class DailyServiceTests(unittest.TestCase):
         self.assertEqual(reply['toast']['type'], 'error'); self.assertEqual(self.row('SELECT COUNT(*) n FROM tasks')['n'], 0)
         reply = self.service.accept_card(self.callback(sid, 'refresh_model'))
         self.assertEqual(reply['toast']['type'], 'success')
-        self.assertIn('仅控制Poe网页展示', json.dumps(reply, ensure_ascii=False))
+        self.assertNotIn('显示思考', json.dumps(reply, ensure_ascii=False))
         self.assertEqual(self.row('SELECT parameters FROM daily_defaults WHERE scope=?', (scope,))['parameters'], '{}')
+
+    def test_hidden_reasoning_rejects_old_form_and_refresh_preserves_other_settings(self):
+        self.use_current_catalog()
+        for mid in ('Claude-Fable-5.1', 'Claude-Opus-5.5'):
+            with self.subTest(mid=mid):
+                sid = self.message('keep question')['session_id']; self.deliver()
+                self.select_model(sid, mid)
+                old_model = self.catalog.get(mid)
+                old_model['parameters']['show_reasoning'] = {'options':[False,True],'default':False}
+                previous = {'web_search':True,'reasoning_effort':'max','show_reasoning':True}
+                with self.store.transaction() as c:
+                    c.execute('UPDATE daily_sessions SET model=?,parameters=? WHERE id=?',
+                              (json.dumps(old_model),json.dumps(previous),sid))
+                rejected = self.service.accept_card(self.callback(sid,form={k:json.dumps(v) for k,v in previous.items()}))
+                self.assertIn('刷新本模型设置',rejected['toast']['content'])
+                reply = self.service.accept_card(self.callback(sid,'refresh_model'))
+                self.assertNotIn('显示思考',json.dumps(reply,ensure_ascii=False))
+                changed = json.loads(self.row('SELECT parameters FROM daily_sessions WHERE id=?',(sid,))['parameters'])
+                self.assertEqual(changed,{**previous,'show_reasoning':False})
+                rejected = self.service.accept_card(self.callback(sid,form={k:json.dumps(v) for k,v in previous.items()}))
+                self.assertIn('MODEL_PARAMETERS_INVALID',rejected['toast']['content'])
+                self.assertEqual(self.row('SELECT question FROM daily_batches WHERE session_id=?',(sid,))['question'],'keep question')
+                self.assertEqual(self.row('SELECT COUNT(*) n FROM tasks')['n'],0)
+                self.service.accept_card(self.callback(sid,'cancel_draft'))
+
+    def test_hidden_reasoning_does_not_rewrite_frozen_true_or_personal_defaults(self):
+        self.use_current_catalog()
+        for mid in ('Claude-Fable-5.1', 'Claude-Opus-5.5'):
+            with self.subTest(mid=mid):
+                current = self.catalog.get(mid)
+                old_model = json.loads(json.dumps(current))
+                old_model['parameters']['show_reasoning'] = {'options':[False,True],'default':False}
+                self.service.catalog = DailyCatalog([old_model])
+                sid = self.message('old question')['session_id']; self.deliver()
+                self.select_model(sid,mid)
+                values = {'web_search':True,'reasoning_effort':'max','show_reasoning':True}
+                self.service.accept_card(self.callback(sid,form={k:json.dumps(v) for k,v in values.items()})); self.deliver()
+                self.service.accept_card(self.callback(sid,'default'))
+                before = self.row('SELECT snapshot FROM tasks ORDER BY rowid DESC LIMIT 1')['snapshot']
+                self.service.catalog = DailyCatalog([current])
+                card = self.service.accept_card(self.callback(sid,'status'))
+                self.assertNotIn('显示思考',json.dumps(card,ensure_ascii=False))
+                topic = self.row('SELECT * FROM daily_sessions WHERE id=?',(sid,))
+                self.message('old topic followup',thread_id=topic['thread_id']); self.deliver()
+                followup = json.loads(self.row('SELECT snapshot FROM tasks ORDER BY rowid DESC LIMIT 1')['snapshot'])
+                self.assertEqual(followup['parameters'],values)
+                self.assertEqual(followup['model'],json.loads(before)['model'])
+                future = self.message('new question')['session_id']; self.deliver()
+                self.service.accept_card(self.callback(future,'refresh_model'))
+                self.assertIs(json.loads(self.row('SELECT parameters FROM daily_sessions WHERE id=?',(future,))['parameters'])['show_reasoning'],False)
+                self.assertIs(json.loads(self.row('SELECT parameters FROM daily_defaults')['parameters'])['show_reasoning'],True)
+                self.service.accept_card(self.callback(future,'cancel_draft'))
 
     def test_live_migration_missing_source_creates_no_empty_database(self):
         from bridge.daily_store import migrate_live

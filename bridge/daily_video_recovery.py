@@ -21,7 +21,8 @@ DECISION = 'read-generated-video-once'
 
 
 def context(store, c, task_id):
-    from .daily_video_results import MODEL, require_video_inputs
+    from .daily_video_results import has_video_profile, require_video_inputs
+    from .daily_seedance_drafts import configuration_matches
     row = c.execute('SELECT t.*,j.session_id,j.batch_id,j.phase,j.document_id,j.tab_id,'
         'j.parameters_readback,j.submission_id,j.question_id,j.answer_id,j.error_code AS job_error '
         'FROM tasks t JOIN daily_jobs j ON t.id=j.task_id WHERE t.id=?', (task_id,)).fetchone()
@@ -34,10 +35,9 @@ def context(store, c, task_id):
     job = dict(row)
     topic = store.topic(c, job['session_id'], job['scope'])
     snap = json.loads(job['snapshot'])
-    require(snap['model']['id'] == MODEL and snap['model']['url'] == 'https://poe.com/' + MODEL
-        and encoded(snap['model']) == encoded(json.loads(topic['model']))
-        and encoded(snap['parameters']) == encoded(json.loads(topic['parameters']))
-        == encoded(json.loads(job['parameters_readback']))
+    require(has_video_profile(snap['model']) and snap['model']['url'] == 'https://poe.com/' + snap['model']['id']
+        and configuration_matches(c,job,topic,snap)
+        and encoded(snap['parameters']) == encoded(json.loads(job['parameters_readback']))
         and topic['state'] == 'REVIEW' and matches(CHAT, topic['poe_url'])
         and topic['thread_id'] and topic['root_id']
         and Scope(topic['app_id'], topic['tenant_key'], topic['user_id'], topic['chat_id']).key() == job['scope']

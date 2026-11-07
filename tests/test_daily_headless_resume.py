@@ -18,6 +18,151 @@ from bridge.lock import ProcessLock
 
 
 class ResumeTests(unittest.TestCase):
+    def unconnected_fixture(self):
+        self.closed_fixture()
+        with self.store.transaction() as c:
+            save_health(c, {'binding_id':self.config['binding_id'],'launch_id':self.old['launch_id'],
+                            'state':'STARTING','code':'DAILY_POE_LOGIN_NOT_READY'})
+            self.put(c,'daily_native',{'state':'CLOSED'})
+
+    def test_unconnected_start_recovery_preserves_original_and_starts_once(self):
+        self.unconnected_fixture()
+        with closing(self.store.connect()) as c:before=read_health(c)
+        first=request(self.root,recover_start=True)
+        self.assertEqual(request(self.root,recover_start=True),first)
+        self.assertEqual(self.saved()['context']['headless'],before)
+        self.assertEqual(self.saved()['recovery'],'closed-unconnected-start')
+        from pathlib import Path
+        self.assertTrue(Path(self.saved()['backup']).is_file())
+        self.closed_online()
+        self.assertEqual(self.wake().tick(),'DAILY_HEADLESS_START_REQUESTED')
+        self.assertEqual(self.saved()['state'],'CONSUMED')
+        self.assertEqual(self.f.launch.call_count,2)
+        with closing(self.store.connect()) as c:
+            self.assertEqual(read_health(c)['state'],'STARTING')
+            self.assertNotEqual(read_health(c)['launch_id'],before['launch_id'])
+        self.f.owned.return_value={200}
+        self.assertEqual(self.wake().tick(),'DAILY_HEADLESS_WAITING')
+        self.assertEqual(self.f.launch.call_count,2)
+
+    def test_unconnected_start_recovery_rejects_active_or_unconfirmed_exit(self):
+        self.unconnected_fixture()
+        self.f.owned.return_value={100}
+        with self.assertRaisesRegex(BridgeError,'PROFILE_BUSY'):request(self.root,recover_start=True)
+        self.f.owned.return_value=set();self.f.validate.side_effect=BridgeError('DAILY_HEADLESS_NORMAL_EXIT_REQUIRED')
+        with self.assertRaisesRegex(BridgeError,'NORMAL_EXIT_REQUIRED'):request(self.root,recover_start=True)
+        self.f.validate.side_effect=None
+        with self.store.transaction() as c:self.put(c,'daily_native',{'state':'CONNECTED','heartbeat':time.time()-600})
+        with self.assertRaisesRegex(BridgeError,'NATIVE_CONNECTED'):request(self.root,recover_start=True)
+        self.assertFalse(self.saved())
+
+    def test_unconnected_start_cannot_release_unknown_bound_or_blocked_instances(self):
+        for patch_value in ({'browser_pid':100},{'state':'LOGIN_REQUIRED'},{'state':'REVIEW_REQUIRED'},
+                            {'launch_id':'wrong'},{'code':'HEADLESS_LOGIN_CHECK_FAILED'}):
+            self.unconnected_fixture()
+            with self.store.transaction() as c:save_health(c,{**read_health(c),**patch_value})
+            with self.assertRaisesRegex(BridgeError,'START_RECOVERY_UNSUPPORTED'):request(self.root,recover_start=True)
+        self.unconnected_fixture();write_json(self.runner.path,{**self.old,'state':'INTENT_RECORDED'})
+        with self.assertRaisesRegex(BridgeError,'START_RECOVERY_UNSUPPORTED'):request(self.root,recover_start=True)
+        self.assertFalse(self.saved())
+
+    def test_unconnected_start_requires_idle_audited_maintenance_and_unchanged_context(self):
+        self.unconnected_fixture()
+        with self.store.transaction() as c:self.put(c,'daily_extension_maintenance',{'state':'RELOAD_REQUESTED'})
+        with self.assertRaisesRegex(BridgeError,'MAINTENANCE_UNRESOLVED'):request(self.root,recover_start=True)
+        with self.store.transaction() as c:
+            self.put(c,'daily_extension_maintenance',{'state':'CANCELLED'});c.execute('UPDATE daily_executor SET clean=0')
+        with self.assertRaisesRegex(BridgeError,'RESUME_BUSY'):request(self.root,recover_start=True)
+        with self.store.transaction() as c:c.execute('UPDATE daily_executor SET clean=1')
+        request(self.root,recover_start=True);self.closed_online()
+        with self.store.transaction() as c:save_health(c,{**read_health(c),'browser_pid':100})
+        self.assertEqual(self.wake().tick(),'DAILY_HEADLESS_START_RECOVERY_UNSUPPORTED')
+        self.assertEqual(self.f.launch.call_count,1)
+
+    def test_unconnected_start_is_never_automatic_or_rearmed_after_unknown_launch(self):
+        self.unconnected_fixture();self.closed_online()
+        self.assertNotEqual(self.wake().tick(),'DAILY_HEADLESS_START_REQUESTED')
+        self.assertEqual(self.f.launch.call_count,1)
+        self.unconnected_fixture();request(self.root,recover_start=True);self.closed_online()
+        with patch.object(self.runner,'_start',side_effect=OSError('unknown launch')):
+            self.assertEqual(self.wake().tick(),'DAILY_BROWSER_WAKE_UNAVAILABLE')
+        self.assertEqual(self.saved()['state'],'CONSUMED')
+        self.unconnected_fixture()
+        with self.assertRaisesRegex(BridgeError,'ALREADY_CONSUMED'):request(self.root,recover_start=True)
+
+    def failed_check_fixture(self, code='HEADLESS_LOGIN_CHECK_FAILED'):
+        self.closed_fixture()
+        with self.store.transaction() as c:
+            save_health(c, {**read_health(c), 'state': 'REVIEW_REQUIRED', 'code': code})
+            self.put(c, 'daily_native', {'state': 'CLOSED'})
+
+    def test_explicit_failed_check_recovery_preserves_failure_and_requires_fresh_login(self):
+        self.failed_check_fixture('HEADLESS_LOGIN_BROWSER_SECURITY_PAGE')
+        with closing(self.store.connect()) as c:
+            before = read_health(c)
+        first = request(self.root, recover_check=True)
+        self.assertEqual(request(self.root, recover_check=True), first)
+        self.assertEqual(self.saved()['context']['headless'], before)
+        self.assertEqual(self.saved()['recovery'], 'closed-login-check-instance')
+        self.closed_online()
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_START_REQUESTED')
+        self.assertEqual(self.saved()['state'], 'CONSUMED')
+        with closing(self.store.connect()) as c:
+            self.assertEqual(read_health(c)['state'], 'STARTING')
+        self.assertEqual(self.f.launch.call_count, 2)
+
+    def test_failed_check_without_explicit_request_stays_paused(self):
+        self.failed_check_fixture()
+        self.closed_online()
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_REVIEW_REQUIRED')
+        self.assertEqual(self.f.launch.call_count, 1)
+
+    def test_failed_check_recovery_requires_closed_normal_profile_and_clean_executor(self):
+        self.failed_check_fixture()
+        self.f.owned.return_value = {101}
+        with self.assertRaisesRegex(BridgeError, 'PROFILE_BUSY'):
+            request(self.root, recover_check=True)
+        self.f.owned.return_value = set()
+        self.f.validate.side_effect = BridgeError('DAILY_HEADLESS_NORMAL_EXIT_REQUIRED')
+        with self.assertRaisesRegex(BridgeError, 'NORMAL_EXIT_REQUIRED'):
+            request(self.root, recover_check=True)
+        self.f.validate.side_effect = None
+        with self.store.transaction() as c:
+            self.put(c, 'daily_native', {'state': 'CONNECTED', 'heartbeat': time.time()-600})
+        with self.assertRaisesRegex(BridgeError, 'NATIVE_CONNECTED'):
+            request(self.root, recover_check=True)
+        with self.store.transaction() as c:
+            self.put(c, 'daily_native', {'state': 'CLOSED'})
+            c.execute('UPDATE daily_executor SET clean=0')
+        with self.assertRaisesRegex(BridgeError, 'RESUME_BUSY'):
+            request(self.root, recover_check=True)
+        self.assertFalse(self.saved())
+
+    def test_check_recovery_cannot_release_login_challenge_permission_or_unknown_layout(self):
+        for code in ('HEADLESS_LOGIN_REQUIRED', 'HEADLESS_LOGIN_CHALLENGE',
+                     'HEADLESS_LOGIN_PERMISSION_REQUIRED', 'HEADLESS_LOGIN_LAYOUT_UNCONFIRMED'):
+            self.failed_check_fixture(code)
+            with self.assertRaisesRegex(BridgeError, 'RECOVERY_UNSUPPORTED'):
+                request(self.root, recover_check=True)
+        self.assertFalse(self.saved())
+
+    def test_check_recovery_does_not_rearm_unknown_launch_or_rewrite_cancelled_tasks(self):
+        self.failed_check_fixture()
+        self.f.f.f.start(text='synthetic cancelled task')
+        with self.store.transaction() as c:
+            c.execute("UPDATE tasks SET state='CANCELLED'")
+            before = [tuple(r) for r in c.execute('SELECT * FROM tasks')]
+        request(self.root, recover_check=True)
+        self.closed_online()
+        with patch.object(self.runner, '_start', side_effect=OSError('unknown launch')):
+            self.assertEqual(self.wake().tick(), 'DAILY_BROWSER_WAKE_UNAVAILABLE')
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_PAUSED')
+        self.failed_check_fixture()
+        with self.assertRaisesRegex(BridgeError, 'ALREADY_CONSUMED'):
+            request(self.root, recover_check=True)
+        with closing(self.store.connect()) as c:
+            self.assertEqual([tuple(r) for r in c.execute('SELECT * FROM tasks')], before)
+
     def closed_fixture(self):
         pause(self.root)
         with self.store.transaction() as c:
@@ -29,6 +174,79 @@ class ResumeTests(unittest.TestCase):
         pause(self.root, False)
         with self.store.transaction() as c:
             self.put(c, 'daily_gateway', {**read(c, 'daily_gateway'), 'state': 'RUNNING'})
+
+    def disconnected_fixture(self):
+        self.closed_fixture()
+        with self.store.transaction() as c:
+            save_health(c, {**read_health(c), 'binding_id':self.config['binding_id'],
+                           'launch_id':self.old['launch_id'], 'browser_pid':self.old['pid'], 'state':'DISCONNECTED',
+                           'code':'DAILY_HEADLESS_NATIVE_DISCONNECTED', 'clean_disconnect':False})
+            self.put(c, 'daily_native', {'state':'CLOSED'})
+
+    def test_closed_disconnected_recovery_keeps_old_failure_and_review_task(self):
+        self.disconnected_fixture()
+        self.f.f.f.start(text='synthetic paused question')
+        with self.store.transaction() as c:
+            c.execute("UPDATE tasks SET state='NEEDS_REVIEW'")
+            before = read_health(c)
+            tasks = [tuple(r) for r in c.execute('SELECT * FROM tasks')]
+        requested = request(self.root, recover_closed=True)
+        self.assertEqual(request(self.root, recover_closed=True), requested)
+        self.assertEqual(self.saved()['context']['headless'], before)
+        self.assertEqual(self.saved()['recovery'], 'closed-disconnected-instance')
+        self.closed_online()
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_START_REQUESTED')
+        self.assertEqual(self.saved()['state'], 'CONSUMED')
+        self.assertEqual(self.f.launch.call_count, 2)
+        with closing(self.store.connect()) as c:
+            self.assertEqual([tuple(r) for r in c.execute('SELECT * FROM tasks')], tasks)
+            self.assertEqual(read_health(c)['state'], 'STARTING')
+        self.f.owned.return_value = {200}
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_WAITING')
+        self.assertEqual(self.f.launch.call_count, 2)
+
+    def test_closed_disconnected_recovery_requires_current_clean_normal_closed_instance(self):
+        self.disconnected_fixture()
+        with self.store.transaction() as c:c.execute('UPDATE daily_executor SET clean=0')
+        with self.assertRaisesRegex(BridgeError, 'RESUME_BUSY'):request(self.root, recover_closed=True)
+        with self.store.transaction() as c:c.execute('UPDATE daily_executor SET clean=1')
+        self.f.owned.return_value = {100}
+        with self.assertRaisesRegex(BridgeError, 'PROFILE_BUSY'):request(self.root, recover_closed=True)
+        self.f.owned.return_value = set()
+        self.f.validate.side_effect = BridgeError('DAILY_HEADLESS_NORMAL_EXIT_REQUIRED')
+        with self.assertRaisesRegex(BridgeError, 'NORMAL_EXIT_REQUIRED'):request(self.root, recover_closed=True)
+        self.f.validate.side_effect = None
+        with self.store.transaction() as c:
+            self.put(c, 'daily_native', {'state':'CONNECTED', 'heartbeat':time.time()-600})
+        with self.assertRaisesRegex(BridgeError, 'NATIVE_CONNECTED'):request(self.root, recover_closed=True)
+        self.assertFalse(self.saved())
+
+    def test_closed_disconnected_recovery_rejects_unknown_or_changed_context(self):
+        for change in ({'code':'UNKNOWN'}, {'state':'LOGIN_REQUIRED'}, {'launch_id':'wrong'}):
+            self.disconnected_fixture()
+            with self.store.transaction() as c:save_health(c, {**read_health(c), **change})
+            with self.assertRaisesRegex(BridgeError, 'INSTANCE_CHANGED'):request(self.root, recover_closed=True)
+        self.disconnected_fixture()
+        with self.store.transaction() as c:self.put(c, 'daily_extension_maintenance', {'state':'RELOAD_REQUESTED'})
+        with self.assertRaisesRegex(BridgeError, 'MAINTENANCE_UNRESOLVED'):request(self.root, recover_closed=True)
+        with self.store.transaction() as c:self.put(c, 'daily_extension_maintenance', {'state':'CANCELLED'})
+        request(self.root, recover_closed=True)
+        self.closed_online()
+        with self.store.transaction() as c:save_health(c, {**read_health(c), 'clean_disconnect':True})
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_RESUME_INSTANCE_CHANGED')
+        self.assertEqual(self.f.launch.call_count, 1)
+
+    def test_closed_disconnected_requires_explicit_request_and_never_rearms_unknown_start(self):
+        self.disconnected_fixture(); self.closed_online()
+        self.f.now += 6
+        self.assertEqual(self.wake().tick(), 'DAILY_HEADLESS_EXIT_UNCONFIRMED')
+        self.assertEqual(self.f.launch.call_count, 1)
+        self.disconnected_fixture(); request(self.root, recover_closed=True); self.closed_online()
+        with patch.object(self.runner, '_start', side_effect=OSError('unknown launch')):
+            self.assertEqual(self.wake().tick(), 'DAILY_BROWSER_WAKE_UNAVAILABLE')
+        self.assertEqual(self.saved()['state'], 'CONSUMED')
+        self.disconnected_fixture()
+        with self.assertRaisesRegex(BridgeError, 'ALREADY_CONSUMED'):request(self.root, recover_closed=True)
 
     def test_closed_ready_recovery_preserves_old_proofs_backs_up_and_starts_once(self):
         self.closed_fixture()

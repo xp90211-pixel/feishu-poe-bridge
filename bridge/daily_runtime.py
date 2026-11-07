@@ -127,6 +127,11 @@ class DailyGatewayRuntime:
             if self._error is None:self._error=code
         self._stop.set()
 
+    def _diagnose(self,code,error):
+        from .daily_startup import log_code
+        try:log_code(self.root,code,error=error)
+        except Exception:pass  # A failed log write must not kill shutdown.
+
     def build_event_handler(self):
         return build_event_dispatcher(self.on_sdk_message,card_callback=self.on_sdk_card)
 
@@ -188,37 +193,55 @@ class DailyGatewayRuntime:
                         cleanup_at = time.monotonic() + 30
                 elif role=='browser-wake':self.browser_wake.tick()
                 else:self._write_health()
-            except Exception:
-                self._fail('DAILY_'+role.upper()+'_FAILED');return
+            except Exception as error:
+                code='DAILY_'+role.upper()+'_FAILED'
+                self._fail(code);self._diagnose(code,error);return
             self._stop.wait(2 if role=='browser-wake' else 1 if role=='heartbeat' else .25)
 
     def _manage(self):
         self._stop.wait()
-        self._state='STOPPING'
-        try:
-            self._write_health()
-            # Wait for event callbacks and owned downloads/delivery first.
-            with self._event_mutex:pass
-            for thread in self._workers:thread.join()
-            self._sdk_stopped.wait()
-            # A Native peer sees STOPPING/stale health and exits. Never release
-            # the gateway lock while its executor is still owned elsewhere.
-            while True:
-                executor=ProcessLock(self.root/'.local/browser-executor.lock')
-                try:executor.__enter__();break
-                except BridgeError:time.sleep(.1)
+        attempt=0
+        diagnosed=set()
+        while True:
+            self._state='STOPPING'
+            stage='HEALTH'
             try:
-                self.store.recover_execution()
-                self._state='FAILED' if self._error else 'CLOSED'
                 self._write_health()
-            finally:executor.__exit__(None,None,None)
-        except Exception:
-            self._error='DAILY_CLEANUP_FAILED'
-            self._state='FAILED'
-            # Keep ownership on unconfirmed drain; caller sees not closed.
+                # Wait for event callbacks and owned downloads/delivery first.
+                stage='DRAIN'
+                with self._event_mutex:pass
+                for thread in self._workers:thread.join()
+                self._sdk_stopped.wait()
+                # A Native peer sees STOPPING/stale health and exits. Never
+                # release ownership while its executor is owned elsewhere.
+                stage='EXECUTOR'
+                while True:
+                    executor=ProcessLock(self.root/'.local/browser-executor.lock')
+                    try:executor.__enter__();break
+                    except BridgeError:time.sleep(.1)
+                try:
+                    stage='RECOVERY'
+                    self.store.recover_execution()
+                    stage='FINAL_HEALTH'
+                    self._state='FAILED' if self._error else 'CLOSED'
+                    self._write_health()
+                finally:executor.__exit__(None,None,None)
+                stage='UNLOCK'
+                self._gateway_lock.__exit__(None,None,None);self._gateway_owned=False
+            except Exception as error:
+                self._fail('DAILY_CLEANUP_FAILED')
+                self._state='STOPPING'
+                if stage not in diagnosed:
+                    self._diagnose('DAILY_CLEANUP_'+stage+'_FAILED',error)
+                    diagnosed.add(stage)
+                # Retry only local drain/recovery, never an external send.
+                # Previously this thread returned with the lock retained and
+                # the SDK/main threads waited forever, defeating supervision.
+                time.sleep(min(30,.25*2**min(attempt,7)))
+                attempt+=1
+                continue
+            self._closed.set()
             return
-        self._gateway_lock.__exit__(None,None,None);self._gateway_owned=False
-        self._closed.set()
 
     def close(self,timeout=5):
         self._stop.set()

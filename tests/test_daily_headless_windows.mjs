@@ -26,6 +26,33 @@ test('only the single explicit blank launch window becomes bootstrap ownership',
   await assert.rejects(rememberHeadlessBootstrap(other.api),{code:'DAILY_HEADLESS_BOOTSTRAP_UNCONFIRMED'});
 });
 
+test('only unfinished blank launch states can be rechecked without acquiring ownership',async()=>{
+  for(const mode of ['no-window','no-tab','loading','pending-blank']){
+    const f=fixture();
+    if(mode==='no-window')f.windows.length=0;
+    if(mode==='no-tab')f.windows[0].tabs=[];
+    if(mode==='loading')Object.assign(f.windows[0].tabs[0],{url:'',status:'loading'});
+    if(mode==='pending-blank')f.windows[0].tabs[0].pendingUrl='about:blank';
+    await assert.rejects(rememberHeadlessBootstrap(f.api),{code:'DAILY_HEADLESS_BOOTSTRAP_PENDING'});
+    assert.equal(f.session.dailyHeadlessBootstrap,undefined);assert.deepEqual(f.events,[]);
+  }
+});
+
+test('foreign, missing-permission and ambiguous windows cannot become pending blank launches',async()=>{
+  for(const mode of ['foreign-pending','foreign-page','missing-url','second-window','second-tab','private','popup']){
+    const f=fixture(),w=f.windows[0],tab=w.tabs[0];
+    if(mode==='foreign-pending')tab.pendingUrl='https://poe.com/';
+    if(mode==='foreign-page')Object.assign(tab,{url:'https://poe.com/',status:'loading'});
+    if(mode==='missing-url')delete tab.url;
+    if(mode==='second-window')f.windows.push({id:2,type:'normal',tabs:[]});
+    if(mode==='second-tab')w.tabs.push({id:11,windowId:1});
+    if(mode==='private')w.incognito=true;
+    if(mode==='popup')w.type='popup';
+    await assert.rejects(rememberHeadlessBootstrap(f.api),{code:'DAILY_HEADLESS_BOOTSTRAP_UNCONFIRMED'});
+    assert.equal(f.session.dailyHeadlessBootstrap,undefined);assert.deepEqual(f.events,[]);
+  }
+});
+
 test('normal shutdown proves idle draft then gets Native permission before removing exact owned windows',async()=>{
   const f=fixture({execution:true});await shutdownHeadlessWindows(f.api,f.permit);
   assert.deepEqual(f.events,['empty-proof','native-permit','remove:2','remove:1']);

@@ -105,3 +105,33 @@ test('an unexpected tab prevents closing the window and invalidates the success'
   const f=runner({mixedWindow:true}),result=await f.run();assert.equal(result.ok,false);
   assert.equal(result.cleanup_code,'HEADLESS_LOGIN_CLEANUP_UNCONFIRMED');assert.deepEqual(f.removed,[]);
 });
+
+test('Chrome privacy interstitials stop before page inspection without bypassing or retrying',async()=>{
+  for(const title of ['隐私设置错误','Privacy error']){
+    const f=runner(),get=f.api.tabs.get;
+    f.api.tabs.get=async()=>({...await get(),title});
+    const result=await f.run();
+    assert.equal(result.code,'HEADLESS_LOGIN_BROWSER_SECURITY_PAGE');
+    assert.equal(result.ok,false);assert.equal(result.observations,0);
+    assert.equal(f.specs.length,0);assert.deepEqual(f.removed,[2]);
+    assert.equal(result.poe_send_enabled,false);
+  }
+});
+
+test('Chrome API failures identify their stage without leaking exception text',async()=>{
+  for(const [area,method,code,closed] of [
+    ['permissions','contains','HEADLESS_LOGIN_PERMISSION_CHECK_FAILED',false],
+    ['windows','getAll','HEADLESS_LOGIN_WINDOW_LIST_FAILED',false],
+    ['windows','create','HEADLESS_LOGIN_WINDOW_CREATE_FAILED',false],
+    ['tabs','get','HEADLESS_LOGIN_TAB_READ_FAILED',true],
+    ['scripting','executeScript','HEADLESS_LOGIN_PAGE_READ_FAILED',true],
+  ]){
+    const f=runner();let attempts=0;
+    f.api[area][method]=async()=>{attempts++;throw new Error('private-account@example.test secret-token');};
+    const result=await f.run();
+    assert.equal(result.code,code);assert.equal(result.ok,false);assert.equal(attempts,1);
+    assert.equal(result.window_closed,closed);
+    assert.equal(JSON.stringify(result).includes('secret-token'),false);
+    assert.equal(JSON.stringify(result).includes('private-account'),false);
+  }
+});

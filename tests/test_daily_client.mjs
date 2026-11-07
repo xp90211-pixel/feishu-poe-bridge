@@ -10,7 +10,7 @@ test('hello identifies the updated result-reader implementation',async()=>{
 
 function fixture({file=false,failAt=null,disconnectAt=null,reconnect=false,dirty=null,observeError=false,
   optimistic=false,failState='NEEDS_REVIEW',cleanupError=null,video=false,badVideoAck=null,link=false,linkRecovery=null,
-  headless=false,recheck=null,delayMs=0,networkUntil=0,images=false,imageBrowser=false,prebind=false,originalDelayMs=0,transferCapability,transferAck=65536}={}) {
+  headless=false,recheck=null,delayMs=0,networkUntil=0,images=false,imageBrowser=false,prebind=false,originalDelayMs=0,transferCapability,transferAck=65536,omni12=false,seedance=false}={}) {
   const requests=[],actions=[],trace=[],tabUpdates=[],tabRemovals=[],windowCreates=[],storage={},
     sessionStorage={dailyOwnedTab:{id:7},dailyOwnedWindow:{id:4,tab_id:7}};
   let listener,onDisconnect,now=0,offered=false,frame=0,intents=0,observations=0;
@@ -18,9 +18,9 @@ function fixture({file=false,failAt=null,disconnectAt=null,reconnect=false,dirty
   let imageReady=dirty?.result_wait?.state==='DELIVERING',imageCount=0;
   let resultReader={tab_id:8,window_id:9,document_id:'new-read-only-document'},closing=null;
   let loginResult={ok:true,code:'HEADLESS_LOGIN_UI_READY'};
-  const mid=video?'Gemini-Omni-1.1-Flash':images?'GPT-Image-2.5-Sunburst':'GPT-5.4-Nano',entry='https://poe.com/'+mid;
+  const mid=video?(seedance?'Seedance-2.5-EL':omni12?'Gemini-Omni-1.2-Flash':'Gemini-Omni-1.1-Flash'):images?'GPT-Image-2.6-Sunburst':'GPT-5.4-Nano',entry='https://poe.com/'+mid;
   const imageResults=[1,2].map(i=>({source_url:`https://pfst.cf2.poecdn.net/base/image/${String(i).padStart(64,'0')}?w=1024&h=1024&pmaid=12345`,width:1024,height:1024}));
-  const job={task_id:'a'.repeat(32),session_id:'b'.repeat(32),model:{id:mid,url:entry,profile:video?'omni-video-v1':images?'sunburst-image-v1':'nano'},
+  const job={task_id:'a'.repeat(32),session_id:'b'.repeat(32),model:{id:mid,url:entry,profile:video?(seedance?'seedance-25-el-video-v1':omni12?'omni-12-video-v1':'omni-video-v1'):images?'sunburst-26-image-v1':'nano'},
     target_url:entry,last_question_id:null,last_answer_id:null,question:'synthetic question',parameters:{verbosity:'low'},
     files:file?[{file_id:'f'.repeat(32),name:'x.bin',mime:'x/custom',actual_size:0,declared_size:0,complete:true}]:[]};
   let tabs=[{id:7,windowId:4,url:entry,status:'complete',incognito:false}];storage.dailyTabId=7;
@@ -478,9 +478,9 @@ test('stale original result is read once in a distinct document and closed only 
 });
 
 test('every model and attachments continue beyond 600 and 1800 seconds with backoff and one reader',async()=>{
-  for(const profile of ['nano','claude-fable-v1','gemini-flash-v1','grok-v1','muse-v1','omni-video-v1','omni-video-v2',
-    'grok-47-v1','astra-v1','claude-opus-v1','sunburst-image-v1']){
-    const f=fixture({video:profile.startsWith('omni'),images:profile==='sunburst-image-v1',file:true,recheck:'long',delayMs:3700000});
+  for(const profile of ['nano','claude-fable-v1','gemini-flash-v1','grok-v1','muse-v1','omni-video-v1','omni-video-v2','omni-12-video-v1','seedance-25-el-video-v1',
+    'grok-47-v1','astra-v1','claude-opus-v1','sunburst-image-v1','sunburst-26-image-v1']){
+    const f=fixture({video:profile.startsWith('omni')||profile.startsWith('seedance'),seedance:profile.startsWith('seedance'),omni12:profile==='omni-12-video-v1',images:profile.startsWith('sunburst'),file:true,recheck:'long',delayMs:3700000});
     f.job.model.profile=profile;
     await f.client.open();await f.client.step();
     assert.equal(f.client.completed,1,profile);assert.ok(f.getNow()>3700000);
@@ -753,8 +753,8 @@ test('explicit recovery after extension reload requires original document and fu
 });
 
 test('reference job negotiates support and verifies upload parameters before Native intent',async()=>{
-  for(const profile of ['omni-video-v1','omni-video-v2']) {
-    const f=fixture({video:true,file:true});f.job.model.profile=profile;
+  for(const profile of ['omni-video-v1','omni-video-v2','omni-12-video-v1','seedance-25-el-video-v1']) {
+    const f=fixture({video:true,file:true,omni12:profile==='omni-12-video-v1',seedance:profile.startsWith('seedance')});f.job.model.profile=profile;
     await f.client.open();await f.client.step();
     assert.equal(f.requests[0].reference_capability,'omni-reference-v1');
     assert.ok(f.trace.indexOf('page:set_files')<f.trace.indexOf('page:verify_parameters'));

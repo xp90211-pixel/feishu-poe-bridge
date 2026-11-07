@@ -3,6 +3,17 @@
 import {chunkSize,encodeChunk} from './daily-transfer.mjs';
 const fail = code => Object.assign(new Error(code), {dailyCode: code});
 const require = (condition, code) => { if (!condition) throw fail(code); };
+// A MOV result is eligible only for the new task contract that explicitly
+// froze that output format. Old snapshots keep their MP4-only contract.
+export function expectedDailyVideoMime(job = null) {
+  if (job?.model?.id === 'Seedance-2.5-EL' && job.model.profile === 'seedance-25-el-video-v2') {
+    require(['mp4', 'mov'].includes(job.parameters?.format), 'DAILY_VIDEO_FORMAT_UNSUPPORTED');
+    return job.parameters.format === 'mov' ? 'video/quicktime' : 'video/mp4';
+  }
+  return 'video/mp4';
+}
+const videoSource = value => typeof value === 'string'
+  && /^https:\/\/pfst\.cf2\.poecdn\.net\/base\/video\/[A-Za-z0-9_-]{1,256}(?:\?pmaid=[0-9]{1,20})?$/u.test(value);
 const classes = (root, prefix) => [...root.querySelectorAll('[class]')].filter(node =>
   [...node.classList].some(name => name.startsWith(prefix)));
 // Four fixed locations, bounded counts (2 means 2+) and booleans only. Keep
@@ -42,7 +53,8 @@ export function isBoundVideoPlayback(event, media) {
   return slider && ['input','change'].includes(event.type);
 }
 
-export function inspectDailyVideoResult(row, visible) {
+export function inspectDailyVideoResult(row, visible, job = null) {
+  const mime = expectedDailyVideoMime(job);
   require(row?.isConnected && /^message-[1-9][0-9]{0,23}$/u.test(row.id)
     && classes(row, 'Message_leftSideMessageBubble__').length === 1,
   'DAILY_VIDEO_RESULT_UNVERIFIED');
@@ -60,11 +72,19 @@ export function inspectDailyVideoResult(row, visible) {
     const type = files.length === 1 && files[0].tagName === 'A'
       && [...files[0].classList].some(name => name.startsWith('Attachments_attachment__'));
     const shown = contained && visible(groups[0]) && visible(files[0]);
-    const url = files.length === 1
-      && /^https:\/\/pfst\.cf2\.poecdn\.net\/base\/video\/[A-Za-z0-9_-]{1,256}(?:\?pmaid=[0-9]{1,20})?$/u
-        .test(files[0].getAttribute('href') ?? '');
+    const url = files.length === 1 && videoSource(files[0].getAttribute('href'));
     require(contained && type && shown && url, layoutCode('PREVIEW',
       {G: groups.length, F: files.length, C: contained, T: type, V: shown, U: url}));
+    // Compatibility candidate: some MOV codecs cannot mount a Chrome player.
+    // Use only the bound completed answer's unique original video file link;
+    // HEAD/download must still prove video/quicktime before any delivery.
+    // No dimensions are invented when the original cannot be decoded.
+    if (mime === 'video/quicktime') {
+      require(!row.querySelector('audio,video,source,iframe')
+        && groups[0].querySelectorAll('a').length === 1, 'DAILY_VIDEO_RESULT_UNVERIFIED');
+      return {ready: true, player: null, source: files[0].getAttribute('href'),
+        mime, width: null, height: null, duration: null};
+    }
     return {ready: false, loading_stage: 'file_preview'};
   }
   const contained = attachments.length === 1 && players.length === 1 && videos.length === 1
@@ -99,17 +119,25 @@ export function inspectDailyVideoResult(row, visible) {
   require(downloads.length <= 1, layoutCode('BUTTONS', {N: downloads.length}));
   if (mounting) return {ready: false, player: players[0], loading_stage: 'player_mounting'};
   const player = players[0], video = videos[0], sources = [...video.querySelectorAll('source')];
-  require(sources.length <= 1 && !video.getAttribute('src') && !video.error,
+  require(sources.length <= 1 && !video.getAttribute('src') && (mime === 'video/quicktime' || !video.error),
     'DAILY_VIDEO_MEDIA_UNVERIFIED');
   let source = null;
   if (sources.length) {
-    require(sources[0].getAttribute('type') === 'video/mp4', 'DAILY_VIDEO_FORMAT_UNSUPPORTED');
+    require(sources[0].getAttribute('type') === mime, 'DAILY_VIDEO_FORMAT_UNSUPPORTED');
     source = sources[0].getAttribute('src');
     // Even a loading placeholder cannot introduce an unrelated source.
-    require(typeof source === 'string'
-      && /^https:\/\/pfst\.cf2\.poecdn\.net\/base\/video\/[A-Za-z0-9_-]{1,256}$/u.test(source)
+    require(videoSource(source)
       && (!(video.currentSrc || video.readyState >= 2) || video.currentSrc === source),
     'DAILY_VIDEO_SOURCE_UNVERIFIED');
+  }
+  if (mime === 'video/quicktime' && sources.length && visible(player)) {
+    require(downloads.length === 1 && downloads[0].tagName === 'BUTTON'
+      && !downloads[0].disabled && downloads[0].getAttribute('aria-disabled') !== 'true'
+      && downloads[0].getAttribute('data-downloading') === 'false', 'DAILY_VIDEO_DOWNLOAD_UNAVAILABLE');
+    // The original MOV download does not depend on local codec support. Keep
+    // optional decode metadata absent across lazy-player transitions so its
+    // late availability cannot invalidate a transfer of this same file.
+    return {ready: true, player, source, mime, width: null, height: null, duration: null};
   }
   if (!visible(player)) {
     // Observed lazy transition: own opacity=0 with no source/busy=true,
@@ -138,7 +166,7 @@ export function inspectDailyVideoResult(row, visible) {
     && Number.isSafeInteger(video.videoWidth) && video.videoWidth > 0
     && Number.isSafeInteger(video.videoHeight) && video.videoHeight > 0,
   'DAILY_VIDEO_METADATA_UNVERIFIED');
-  return {ready: true, player, source, mime: 'video/mp4', width: video.videoWidth,
+  return {ready: true, player, source, mime, width: video.videoWidth,
     height: video.videoHeight, duration: video.duration};
 }
 
@@ -146,7 +174,7 @@ export function inspectDailyVideoResult(row, visible) {
 // No response body, cookies, redirects or arbitrary URL supplied by a task.
 export async function inspectDailyVideoLink({inspect, window: win = globalThis}) {
   const media = inspect();
-  require(media.ready, 'DAILY_VIDEO_RESULT_UNVERIFIED');
+  require(media.ready && ['video/mp4','video/quicktime'].includes(media.mime), 'DAILY_VIDEO_RESULT_UNVERIFIED');
   const controller = new win.AbortController();
   let timer, response;
   try {
@@ -167,7 +195,7 @@ export async function inspectDailyVideoLink({inspect, window: win = globalThis})
     'DAILY_VIDEO_SOURCE_CHANGED');
   const available = response?.status === 200 && !response.redirected
     && ['basic','cors'].includes(response.type) && response.url === media.source
-    && response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'video/mp4';
+    && response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === media.mime;
   return available ? {available:true, url:media.source, checked_at_ms:Date.now()}
     : {available:false};
 }
@@ -199,7 +227,7 @@ export class DailyVideoDownload {
     this.state = 'OPENING'; // A failed fetch may never be restarted on this task.
     try {
       this.media = this.inspect();
-      require(this.media.ready, 'DAILY_VIDEO_RESULT_UNVERIFIED');
+      require(this.media.ready && ['video/mp4','video/quicktime'].includes(this.media.mime), 'DAILY_VIDEO_RESULT_UNVERIFIED');
       this.controller = new this.win.AbortController();
       this.win.addEventListener?.('pagehide', this.pagehide, {once: true});
       const response = await this.bounded(() => this.win.fetch(this.media.source, {
@@ -210,7 +238,7 @@ export class DailyVideoDownload {
       require(this.state === 'OPENING' && response.status === 200 && !response.redirected
         && ['basic','cors'].includes(response.type) && response.url === this.media.source,
       'DAILY_VIDEO_DOWNLOAD_RESPONSE_UNVERIFIED');
-      require(response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'video/mp4',
+      require(response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === this.media.mime,
         'DAILY_VIDEO_FORMAT_UNSUPPORTED');
       const length = response.headers.get('content-length');
       const encoded = response.headers.get('content-encoding');

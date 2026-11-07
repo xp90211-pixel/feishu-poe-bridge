@@ -64,11 +64,11 @@ def stage(root):
     write_json(plan_path,plan)
     names=['daily-client.mjs','daily-controller.mjs','daily-window.mjs','daily-idle-home.mjs','daily-page.mjs','daily-result-check.mjs','daily-image.mjs','daily-image-client.mjs','daily-wait-close.mjs',
            'daily-login-page.mjs','daily-login-check.mjs','daily-headless-windows.mjs','daily-headless-worker.mjs','daily-extension-maintenance.mjs',
-           'daily-headless-popup.html','daily-headless-popup.mjs']
+           'daily-headless-popup.html','daily-headless-popup.mjs','daily-video.mjs','daily-transfer.mjs','daily-seedance-draft.mjs']
     for name in names:shutil.copyfile(root/'extension'/name,lab/'extension'/name)
     spec=importlib.util.spec_from_file_location('headless_daily_build',root/'scripts/build-attachment-page.py')
     builder=importlib.util.module_from_spec(spec);spec.loader.exec_module(builder)
-    bundle=builder.build(['daily-files.mjs','daily-video.mjs','daily-image.mjs','daily-page.mjs','daily-content.mjs'],
+    bundle=builder.build(['daily-transfer.mjs','daily-files.mjs','daily-video.mjs','daily-image.mjs','daily-seedance-draft.mjs','daily-page.mjs','daily-content.mjs'],
                          'return modules["daily-content.mjs"].installDailyContent();')
     (lab/'extension/daily-page-bundle.js').write_text(bundle,encoding='utf-8',newline='\n')
     manifest={**previous,'version':VERSION,'version_name':VERSION+' 专用无头日常候选',
@@ -224,13 +224,14 @@ def quiesce(root):
 def main():
     import argparse
     parser=argparse.ArgumentParser()
-    parser.add_argument('mode',choices=['stage','revise','activate','quiesce','resume','recover-closed','rollback'])
+    parser.add_argument('mode',choices=['stage','revise','activate','quiesce','resume','recover-closed','recover-check','recover-start','rollback'])
     args=parser.parse_args()
     root=Path(__file__).resolve().parent.parent
     try:
-        if args.mode in ('resume', 'recover-closed'):
+        if args.mode in ('resume', 'recover-closed', 'recover-check', 'recover-start'):
             from .daily_headless_resume import request
-            value = request(root, recover_closed=args.mode == 'recover-closed')
+            value = request(root, recover_closed=args.mode == 'recover-closed', recover_check=args.mode == 'recover-check',
+                            recover_start=args.mode == 'recover-start')
         else:
             value=stage(root) if args.mode=='stage' else revise(root) if args.mode=='revise' else quiesce(root) if args.mode=='quiesce' else cutover(root,rollback=args.mode=='rollback')
         print(json.dumps(value,ensure_ascii=True))

@@ -58,7 +58,7 @@ test('changed source, denied GET, redirect, and wrong content type stop before a
 
 function clientFixture(delivery='link',{available=true,failAck=false}={}){
   const calls=[],reader={window_id:2,tab_id:3,document_id:'image-doc'},binding={url:'https://poe.com/chat/Original1234',question_id:'message-1',answer_id:'message-2'};
-  const offer={transfer_id:'a'.repeat(32),job:{task_id:'b'.repeat(32),model:{profile:'sunburst-image-v1'}},
+  const offer={transfer_id:'a'.repeat(32),job:{task_id:'b'.repeat(32),model:{profile:'sunburst-26-image-v1'}},
     image:{height:image.height,source_url:image.source_url,width:image.width},position:0,binding,delivery,borrowed:false,reader:null};
   const checker={reader,open:async()=>reader,inspect:async()=>({ok:true,complete:true,read_only:true,binding,result_type:'images',images:[image]}),
     close:async({beforeRemove}={})=>{await beforeRemove?.();calls.push('close');},
@@ -82,6 +82,14 @@ test('client prefers a verified link, explicit files skip HEAD, fallback reads o
     assert.equal(f.calls.filter(x=>x==='result_image_open').length,expected?1:0);
     assert.equal(f.calls.includes('submit'),false);
   }
+});
+
+test('retired 2.5 image reader still returns its bound original without generating',async()=>{
+  const f=clientFixture('link');f.offer.job.model.profile='sunburst-image-v1';
+  await receiveOriginalImage(f.client,f.offer);
+  assert.equal(f.calls.includes('result_image_link'),true);
+  assert.equal(f.calls.includes('result_image_open'),false);
+  assert.equal(f.calls.includes('submit'),false);
 });
 
 test('unknown link acknowledgement never changes to file or generates another request',async()=>{

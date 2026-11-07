@@ -18,7 +18,7 @@ from .domain import Scope
 from .lock import ProcessLock
 
 DECISION = 'read-existing-link-once'
-SOURCE = re.compile(r'https://pfst\.cf2\.poecdn\.net/base/video/[A-Za-z0-9_-]{1,256}')
+SOURCE = re.compile(r'https://pfst\.cf2\.poecdn\.net/base/video/[A-Za-z0-9_-]{1,256}(?:\?pmaid=[0-9]{1,20})?')
 
 
 def validate_link(url, checked_at_ms, *, now=None):
@@ -32,7 +32,8 @@ def link_text(url):
 
 
 def _context(store, c, task_id):
-    from .daily_video_results import MODEL, require_video_inputs
+    from .daily_video_results import has_video_profile, require_video_inputs
+    from .daily_seedance_drafts import configuration_matches
     row = c.execute('SELECT t.*,j.session_id,j.batch_id,j.phase,j.document_id,j.tab_id,'
         'j.parameters_readback,j.submission_id,j.question_id,j.answer_id FROM tasks t '
         'JOIN daily_jobs j ON j.task_id=t.id WHERE t.id=?',(task_id,)).fetchone()
@@ -42,9 +43,9 @@ def _context(store, c, task_id):
         and matches(MESSAGE,row['question_id']) and matches(MESSAGE,row['answer_id'])
         and row['question_id']!=row['answer_id'], 'DAILY_VIDEO_LINK_GENERATION_UNVERIFIED')
     job=dict(row); topic=store.topic(c,job['session_id'],job['scope']); snap=json.loads(job['snapshot'])
-    require(snap['model']['id']==MODEL and snap['model']['url']=='https://poe.com/'+MODEL
-        and snap['model']==json.loads(topic['model']) and snap['parameters']==json.loads(topic['parameters'])
-        ==json.loads(job['parameters_readback']) and topic['state']=='REVIEW'
+    require(has_video_profile(snap['model']) and snap['model']['url']=='https://poe.com/'+snap['model']['id']
+        and configuration_matches(c,job,topic,snap)
+        and snap['parameters']==json.loads(job['parameters_readback']) and topic['state']=='REVIEW'
         and matches(CHAT,topic['poe_url']) and topic['thread_id'] and topic['root_id']
         and topic['last_question_id']==job['question_id'] and topic['last_answer_id']==job['answer_id']
         and Scope(topic['app_id'],topic['tenant_key'],topic['user_id'],topic['chat_id']).key()==job['scope']
@@ -94,11 +95,18 @@ def link_job(saved):
     The dedicated read-only channel cannot select or transfer these files.
     """
     job=saved['binding']['job'];topic=saved['binding']['topic'];snap=json.loads(job['snapshot'])
+    if 'seedance_draft' in snap:
+        from .daily_seedance_drafts import final_anchor
+        anchor=final_anchor(snap)
+    else:
+        anchor=(job['question_id'],job['answer_id'])
     return {'task_id':job['id'],'session_id':topic['id'],'model':snap['model'],'question':snap['question'],
         'parameters':snap['parameters'],'target_url':topic['poe_url'],
-        'last_question_id':job['question_id'],'last_answer_id':job['answer_id'],
+        'last_question_id':anchor[0],'last_answer_id':anchor[1],
         'files':[{'file_id':f['local_ref'],'name':f['name'],'mime':f['mime'],'actual_size':f['size'],
-                  'declared_size':f['size'],'complete':True} for f in snap['files']]}
+                  'declared_size':f['size'],'complete':True} for f in snap['files']],
+        **({'seedance_draft':snap['seedance_draft']} if 'seedance_draft' in snap else {}),
+        **({'seedance_context':snap['seedance_context']} if 'seedance_context' in snap else {})}
 
 
 def _audit(c, task_id, previous, decision):
@@ -189,7 +197,9 @@ def complete_link(store, task_id, document_id, tab_id, transfer_id, url, checked
         job=saved['binding']['job']
         require(job['document_id']==document_id and job['tab_id']==tab_id,'DAILY_DOCUMENT_CHANGED')
         topic=store.topic(c,job['session_id'],job['scope'])
-        mid=store.emit_daily(c,'video-link-recovery:'+task_id+':0',topic,link_text(url),purpose='video_link')
+        from .daily_seedance_display import video_link_text
+        mid=store.emit_daily(c,'video-link-recovery:'+task_id+':0',topic,
+                            video_link_text(c,job,topic,url),purpose='video_link')
         _audit(c,task_id,{'url':url,'checked_at_ms':checked_at_ms,'outbox_id':mid},'link-complete')
         # The old upload UNKNOWN, file and paused topic remain unchanged.
         return mid

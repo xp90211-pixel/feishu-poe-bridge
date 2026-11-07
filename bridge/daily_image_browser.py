@@ -17,7 +17,7 @@ import uuid
 from .attachment_stream import _linked
 from .daily_execution import CHAT, CODE, DOCUMENT, MESSAGE, TOKEN, matches
 from .daily_image_results import DailyImageResults, MIMES, validate_images, image_link_text
-from .daily_model_support import is_image, IMAGE_MODEL
+from .daily_model_support import is_image
 from .daily_store import encoded, require
 from .lock import ProcessLock
 
@@ -207,14 +207,14 @@ class BrowserImageReads:
     def link(self, transfer, reader, proof):
         with self.store.transaction() as c:
             row=self.bound(c,transfer,reader)
-            delivery,image,_,_=self.context(c,row['outbox_id'])
+            delivery,image,job,_=self.context(c,row['outbox_id'])
             require(row['state']=='BOUND' and delivery['kind'] in ('link','review_link','reader_review_link')
                     and type(proof) is dict and type(proof.get('available')) is bool,'DAILY_IMAGE_LINK_UNVERIFIED')
             if proof['available']:
                 require(set(proof)=={'available','source_url','mime','checked_at_ms'} and proof['source_url']==image['source_url']
                         and proof['mime'] in MIMES and type(proof['checked_at_ms']) is int
                         and 0 <= self.clock()*1000-proof['checked_at_ms'] <= 30000,'DAILY_IMAGE_LINK_UNVERIFIED')
-                content=image_link_text(delivery['position'], image['source_url'])
+                content=image_link_text(delivery['position'], image['source_url'], job['model']['id'])
                 c.execute('UPDATE daily_image_deliveries SET error_code=NULL WHERE outbox_id=?',(row['outbox_id'],))
                 c.execute('UPDATE daily_image_reads SET mime=? WHERE outbox_id=?',(proof['mime'],row['outbox_id']))
             else:

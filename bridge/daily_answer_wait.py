@@ -6,14 +6,13 @@ Legacy unknown tasks have no such record and are never adopted.
 """
 from contextlib import closing
 import json
-import math
 import time
 import uuid
 
 from .daily_execution import CHAT, MESSAGE, DOCUMENT, matches, answer_parts
 from .daily_store import encoded, require
-from .daily_video_links import link_text, validate_link
-from .daily_video_results import is_video
+from .daily_video_links import validate_link
+from .daily_video_results import is_video, require_video_metadata
 from .daily_delivery import receipt_state
 
 CAPABILITY = 'daily-result-wait-v1'
@@ -237,12 +236,10 @@ def finish(store, task, lease, reader, proof, now):
             require(set(proof) == {'binding','url','checked_at_ms','video'}, 'DAILY_WAIT_RESULT_UNVERIFIED')
             validate_link(proof['url'], proof['checked_at_ms'], now=now)
             media = proof['video']
-            require(type(media) is dict and set(media) == {'mime','width','height','duration'} and media['mime'] == 'video/mp4'
-                    and all(type(media[k]) is int and 0 < media[k] <= 32768 for k in ('width','height'))
-                    and type(media['duration']) in (int,float) and math.isfinite(media['duration']) and media['duration'] > 0,
-                    'DAILY_WAIT_RESULT_UNVERIFIED')
+            require_video_metadata(snap, media)
             require(not c.execute('SELECT 1 FROM daily_video_results WHERE task_id=?', (task,)).fetchone(), 'DAILY_WAIT_RESULT_EXISTS')
-            parts, purpose, result = [link_text(proof['url'])], 'video_link', encoded({'kind':'video_download_link', **proof})
+            from .daily_seedance_display import video_link_text
+            parts, purpose, result = [video_link_text(c,job,topic,proof['url'],answer_id=binding['answer_id'])], 'video_link', encoded({'kind':'video_download_link', **proof})
         else:
             answer = proof.get('answer')
             require(set(proof) == {'binding','answer'} and isinstance(answer, str) and answer.strip()
@@ -279,10 +276,7 @@ def video_context(store, task, lease, reader, *, starting=False, proof=None):
                     and set(proof) == {'binding','video'} and proof['binding'] == value['binding'],
                     'DAILY_WAIT_RESULT_UNVERIFIED')
             media = proof['video']
-            require(type(media) is dict and set(media) == {'mime','width','height','duration'} and media['mime'] == 'video/mp4'
-                    and all(type(media[k]) is int and 0 < media[k] <= 32768 for k in ('width','height'))
-                    and type(media['duration']) in (int,float) and math.isfinite(media['duration']) and media['duration'] > 0,
-                    'DAILY_WAIT_RESULT_UNVERIFIED')
+            require_video_metadata(json.loads(job['snapshot']), media)
         else:
             require(value['state'] == 'DOWNLOADING', 'DAILY_WAIT_RESULT_UNVERIFIED')
         return job, value

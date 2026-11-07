@@ -150,7 +150,7 @@ class ThreadTransport:
         self.client = client
 
     def upload_video(self, source, name):
-        require(re.fullmatch(r'Poe-[0-9a-f]{12}\.mp4', name) is not None, 'FEISHU_FILE_NAME_INVALID')
+        require(re.fullmatch(r'Poe-[0-9a-f]{12}\.(?:mp4|mov)', name) is not None, 'FEISHU_FILE_NAME_INVALID')
         return self._upload_result_file(source, name)
 
     def upload_image(self, source, name):

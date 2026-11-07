@@ -21,7 +21,7 @@ import uuid
 from .attachment_stream import _linked
 from .config import valid_identifier
 from .daily_execution import DailyExecution, MESSAGE, TOKEN, matches
-from .daily_model_support import IMAGE_MODEL, IMAGE_PROFILE, is_image, require_ready
+from .daily_model_support import IMAGE_PROFILES, is_image, require_ready
 from .daily_store import DailyStore, encoded, require
 from .domain import BridgeError
 from .lock import ProcessLock
@@ -47,8 +47,9 @@ def original_reply_reference(text):
     return match[1]
 
 
-def image_link_text(position, source):
-    return (f'[Poe / {IMAGE_MODEL}] 第{position+1}张原图\n{source}\n'
+def image_link_text(position, source, model_id):
+    require(model_id in IMAGE_PROFILES, 'DAILY_IMAGE_PROFILE_UNSUPPORTED')
+    return (f'[Poe / {model_id}] 第{position+1}张原图\n{source}\n'
             '请及时保存，链接有效期由Poe决定。\n如需本次全部原图文件，请在本话题发送“发送原图 ”，'
             '空格后粘贴上方完整原图链接；不会重新生成。')
 
@@ -118,7 +119,7 @@ def _new_delivery(c, topic, task, position, kind, now):
 def stage(c, store, job, topic, answer_id, images, now):
     snap = json.loads(job['snapshot'])
     require_ready(c, snap['model'])
-    require(is_image(snap) and snap['model']['profile'] == IMAGE_PROFILE
+    require(is_image(snap) and snap['model']['profile'] == IMAGE_PROFILES[snap['model']['id']]
             and topic['state'] == 'ACTIVE' and topic['thread_id'] and topic['root_id'] and topic['poe_url']
             and all(snap[k] == topic[k] for k in ('app_id', 'tenant_key', 'user_id', 'thread_id', 'root_id'))
             and snap['session_id'] == topic['id'] and snap['reply_chat_id'] == topic['chat_id']
@@ -415,8 +416,10 @@ class DailyImageResults:
     def poll_once(self, transport):
         if not self.enabled or self.stopped():
             return
-        query = ("SELECT i.*,r.source_url,r.width,r.height,r.mime,r.size,r.local_ref FROM daily_image_deliveries i "
+        query = ("SELECT i.*,r.source_url,r.width,r.height,r.mime,r.size,r.local_ref,"
+                 "json_extract(t.snapshot,'$.model.id') AS model_id FROM daily_image_deliveries i "
                  "JOIN daily_image_results r ON r.task_id=i.task_id AND r.position=i.position "
+                 "JOIN tasks t ON t.id=i.task_id "
                  "JOIN outbox o ON o.id=i.outbox_id WHERE i.state IN ('WAIT_CHECK','WAIT_READ','READY_UPLOAD') "
                  "AND o.state='WAITING_FILE' AND i.next_check<=? ORDER BY i.created,i.position LIMIT 1")
         with closing(self.store.connect()) as c:
@@ -497,7 +500,7 @@ class DailyImageResults:
                 with self.store.transaction() as c:
                     c.execute('UPDATE daily_image_results SET mime=? WHERE task_id=? AND position=?', (mime, row['task_id'], row['position']))
                     c.execute("UPDATE daily_image_deliveries SET state='STAGED',error_code=NULL WHERE outbox_id=?", (row['outbox_id'],))
-                    content = image_link_text(row['position'], source)
+                    content = image_link_text(row['position'], source, row['model_id'])
                     c.execute("UPDATE outbox SET state='PENDING',content=?,error_code=NULL WHERE id=? AND state='WAITING_FILE'",
                               (encoded({'text': content}), row['outbox_id']))
                 return

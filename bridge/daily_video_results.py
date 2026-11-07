@@ -7,6 +7,7 @@ calling begin. No URL, local path, file key or content digest comes from it.
 import base64
 from contextlib import closing
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -25,6 +26,12 @@ from .lock import ProcessLock
 MODEL = 'Gemini-Omni-1.1-Flash'
 PROFILE = 'omni-video-v1'
 REFERENCE_PROFILE = 'omni-video-v2'
+VIDEO_PROFILES = {MODEL: (PROFILE, REFERENCE_PROFILE),
+                  'Gemini-Omni-1.2-Flash': ('omni-12-video-v1', 'omni-12-video-v2'),
+                  'Seedance-2.5-EL': ('seedance-25-el-video-v1', 'seedance-25-el-video-v2')}
+VIDEO_MODELS = tuple(VIDEO_PROFILES)
+REFERENCE_PROFILES = (REFERENCE_PROFILE, 'omni-12-video-v1', 'omni-12-video-v2',
+                      'seedance-25-el-video-v1', 'seedance-25-el-video-v2')
 CAPABILITY = 'omni-mp4-v1'
 REFERENCE_CAPABILITY = 'omni-reference-v1'
 LINK_CAPABILITY = 'omni-link-v1'
@@ -41,25 +48,78 @@ INSERT INTO meta(key,value) VALUES('daily_video_results_schema','1');'''
 
 
 def is_video(snapshot):
-    return snapshot.get('model', {}).get('id') == MODEL
+    return snapshot.get('model', {}).get('id') in VIDEO_PROFILES
+
+
+def has_video_profile(model):
+    return model.get('profile') in VIDEO_PROFILES.get(model.get('id'), ())
+
+
+def expected_video_mime(snapshot):
+    model = snapshot.get('model', {})
+    require(has_video_profile(model), 'DAILY_VIDEO_PROFILE_UNSUPPORTED')
+    if model['profile'] == 'seedance-25-el-video-v2':
+        output = snapshot.get('parameters', {}).get('format')
+        require(output in ('mp4', 'mov'), 'DAILY_VIDEO_FORMAT_UNSUPPORTED')
+        return 'video/quicktime' if output == 'mov' else 'video/mp4'
+    return 'video/mp4'
+
+
+def require_video_metadata(snapshot, media, code='DAILY_WAIT_RESULT_UNVERIFIED'):
+    mime = expected_video_mime(snapshot)
+    require(type(media) is dict and set(media) == {'mime', 'width', 'height', 'duration'}
+            and media['mime'] == mime, code)
+    # MOV may be downloadable but unsupported by Chrome's decoder. A completed
+    # unique original-file link + matching anonymous HEAD supplies the result;
+    # null is explicit missing metadata, never synthetic dimensions/duration.
+    absent = all(media[k] is None for k in ('width', 'height', 'duration'))
+    decoded = (all(type(media[k]) is int and 0 < media[k] <= 32768 for k in ('width', 'height'))
+               and type(media['duration']) in (int, float) and math.isfinite(media['duration'])
+               and media['duration'] > 0)
+    require(decoded or mime == 'video/quicktime' and absent, code)
 
 
 def needs_reference_capability(model, files):
-    return model.get('id') == MODEL and (model.get('profile') == REFERENCE_PROFILE or bool(files))
+    return is_video({'model':model}) and (model.get('profile') in REFERENCE_PROFILES or bool(files))
 
 
 def require_video_inputs(model, parameters, files):
-    require(model.get('profile') in (PROFILE, REFERENCE_PROFILE), 'DAILY_VIDEO_PROFILE_UNSUPPORTED')
+    require(has_video_profile(model), 'DAILY_VIDEO_PROFILE_UNSUPPORTED')
     require(type(files) is list and len(files) <= 5, 'FILE_COUNT_REJECTED')
-    tasks = ('Auto', 'Use references') if model['profile'] == REFERENCE_PROFILE else ('Auto',)
+    if model['profile'] in ('seedance-25-el-video-v1', 'seedance-25-el-video-v2'):
+        if model['profile'] == 'seedance-25-el-video-v2':
+            expected_video_mime({'model': model, 'parameters': parameters})
+        task = parameters.get('task')
+        require(task in ('Auto', 'Text-to-Video', 'First Frame', 'First + Last Frame', 'Multimodal Reference'),
+                'MODEL_PARAMETERS_INVALID')
+        if model['profile'] == 'seedance-25-el-video-v2' and parameters.get('draft') == 'final':
+            # The source draft ID and its task/question/answer identity are
+            # verified by the queue/Native intent path. Its original inputs
+            # remain with that draft; final rendering must not reupload them.
+            require(not files, 'DAILY_VIDEO_DRAFT_FINAL_HAS_FILES')
+            return
+        require(task != 'Text-to-Video' or not files, 'DAILY_VIDEO_TEXT_MODE_HAS_FILES')
+        require(task not in ('First Frame', 'First + Last Frame', 'Multimodal Reference') or files,
+                'DAILY_VIDEO_REFERENCE_REQUIRED')
+        require(task != 'First Frame' or len(files) == 1, 'DAILY_VIDEO_FIRST_FRAME_COUNT')
+        require(task != 'First + Last Frame' or len(files) == 2, 'DAILY_VIDEO_FIRST_LAST_COUNT')
+        return
+    if model['profile'] == 'omni-12-video-v2':
+        task = parameters.get('task')
+        require(task in ('Auto', 'Use references', 'First and last frame (2 images)', 'Extend scene'),
+                'MODEL_PARAMETERS_INVALID')
+        require(task == 'Auto' or files, 'DAILY_VIDEO_REFERENCE_REQUIRED')
+        require(task != 'First and last frame (2 images)' or len(files) in (1, 2),
+                'DAILY_VIDEO_FIRST_LAST_COUNT')
+        return
+    tasks = ('Auto', 'Use references') if model['profile'] in REFERENCE_PROFILES else ('Auto',)
     require(parameters.get('task') in tasks, 'MODEL_PARAMETERS_INVALID')
     require(parameters.get('task') != 'Use references' or files, 'DAILY_VIDEO_REFERENCE_REQUIRED')
 
 
 def require_generation_ready(c, model, *, now=None, live=False):
     """Feature/compatibility gate, not a per-question development grant."""
-    require(model.get('id') == MODEL and model.get('profile') in (PROFILE, REFERENCE_PROFILE),
-            'DAILY_VIDEO_PROFILE_UNSUPPORTED')
+    require(has_video_profile(model), 'DAILY_VIDEO_PROFILE_UNSUPPORTED')
     require(c.execute("SELECT 1 FROM meta WHERE key='daily_video_results_schema' AND value='1'").fetchone(),
             'DAILY_VIDEO_MIGRATION_REQUIRED')
     if not live:
@@ -166,6 +226,7 @@ _RETRY_DECISION = 'retry-permission-rejected-upload-once'
 
 
 def _permission_retry_context(store, c, task_id):
+    from .daily_seedance_drafts import configuration_matches
     require(not c.execute("SELECT 1 FROM tasks WHERE state IN ('QUEUED','RUNNING')").fetchone()
             and not c.execute("SELECT 1 FROM outbox WHERE state IN ('PENDING','SENDING','WAITING_FILE')").fetchone()
             and c.execute('SELECT clean FROM daily_executor WHERE id=1').fetchone()[0] == 1
@@ -179,7 +240,7 @@ def _permission_retry_context(store, c, task_id):
             and row['outbox_id'] == uuid.uuid5(uuid.NAMESPACE_URL, 'poe-bridge-daily:answer:'+task_id+':0').hex
             and type(row['size']) is int and 0 < row['size'] <= NATIVE_MAX_EXACT_INTEGER
             and row['declared_size'] in (None, row['size']), 'DAILY_VIDEO_RETRY_REJECTION_REQUIRED')
-    job = c.execute('SELECT t.*,j.session_id,j.phase,j.submission_id,j.question_id,j.answer_id '
+    job = c.execute('SELECT t.*,j.session_id,j.batch_id,j.phase,j.submission_id,j.question_id,j.answer_id '
                     'FROM tasks t JOIN daily_jobs j ON j.task_id=t.id WHERE t.id=?', (task_id,)).fetchone()
     require(job is not None and job['state'] == 'SUCCEEDED' and job['phase'] == 'DONE'
             and matches(TOKEN, job['submission_id']) and matches(MESSAGE, job['question_id'])
@@ -193,14 +254,14 @@ def _permission_retry_context(store, c, task_id):
         snap = json.loads(job['snapshot'])
         require(type(snap) is dict and type(snap.get('model')) is dict and item is not None,
                 'DAILY_VIDEO_RETRY_BINDING_UNVERIFIED')
-        same_config = snap['model'] == json.loads(topic['model']) and snap.get('parameters') == json.loads(topic['parameters'])
+        same_config = configuration_matches(c, dict(job), topic, snap)
         completed = json.loads(job['result']) == {'kind':'video_file','bytes':row['size']}
         empty_content = json.loads(item['content']) == {}
     except (ValueError,TypeError,KeyError):
         raise BridgeError('DAILY_VIDEO_RETRY_BINDING_UNVERIFIED') from None
-    require(is_video(snap) and snap['model'].get('profile') in (PROFILE, REFERENCE_PROFILE)
+    require(has_video_profile(snap['model'])
             and type(snap.get('files')) is list and len(snap['files']) <= 5
-            and snap['model'].get('url') == 'https://poe.com/'+MODEL and same_config and completed
+            and snap['model'].get('url') == 'https://poe.com/'+snap['model']['id'] and same_config and completed
             and topic['state'] == 'REVIEW' and topic['thread_id'] and topic['root_id'] and topic['poe_url']
             and Scope(topic['app_id'],topic['tenant_key'],topic['user_id'],topic['chat_id']).key() == job['scope']
             and all(snap.get(k) == topic[k] for k in ('app_id','tenant_key','user_id','thread_id','root_id'))
@@ -310,8 +371,8 @@ class DailyVideoResults:
         with self.store.transaction() as c:
             job = self.execution.bound(c, task_id, lease, {'SUBMITTED'})
             snap = json.loads(job['snapshot'])
-            require(is_video(snap) and snap['model'].get('profile') in (PROFILE, REFERENCE_PROFILE)
-                    and snap['model'].get('url') == 'https://poe.com/' + MODEL
+            require(has_video_profile(snap['model'])
+                    and snap['model'].get('url') == 'https://poe.com/' + snap['model']['id']
                     and type(snap.get('files')) is list, 'DAILY_VIDEO_TASK_REQUIRED')
             require_video_inputs(snap['model'], snap['parameters'], snap['files'])
             # Reference metadata must still belong to this frozen input batch;
@@ -407,11 +468,15 @@ class DailyVideoResults:
             c.execute("UPDATE daily_batches SET state='DONE' WHERE id=?", (job['batch_id'],))
             c.execute('UPDATE daily_sessions SET last_question_id=?,last_answer_id=? WHERE id=?',
                       (job['question_id'], job['answer_id'], topic['id']))
-            self.store.emit_daily(c, 'video-ready:' + task_id, topic, '视频已生成，正在准备文件回传。')
+            from .daily_seedance_display import draft_id_notice
+            notice = draft_id_notice(c, job, topic)
+            self.store.emit_daily(c, 'video-ready:' + task_id, topic,
+                                  (notice+'\n\n' if notice else '')+'视频已生成，正在准备文件回传。')
             return mid
 
     def finish_link(self, task_id, lease, document_id, tab_id, transfer_id, url, checked_at_ms):
-        from .daily_video_links import validate_link, link_text
+        from .daily_video_links import validate_link
+        from .daily_seedance_display import video_link_text
         validate_link(url, checked_at_ms, now=self.clock())
         with self.store.transaction() as c:
             job, row = self._receiving(c, task_id, lease, document_id, tab_id, transfer_id)
@@ -419,7 +484,8 @@ class DailyVideoResults:
                     and row['outbox_id'] is None, 'DAILY_VIDEO_LINK_STATE_CHANGED')
             with self._open(row): pass
             topic = self.store.topic(c, job['session_id'], job['scope'])
-            mid = self.store.emit_daily(c, 'answer:'+task_id+':0', topic, link_text(url), purpose='video_link')
+            mid = self.store.emit_daily(c, 'answer:'+task_id+':0', topic,
+                                       video_link_text(c,job,topic,url), purpose='video_link')
             c.execute("UPDATE daily_video_results SET state='LINK_STAGED',outbox_id=?,error_code=NULL WHERE task_id=?",(mid,task_id))
             c.execute("UPDATE tasks SET state='SUCCEEDED',result=?,finished=? WHERE id=?",
                       (encoded({'kind':'video_download_link','url':url,'checked_at_ms':checked_at_ms}),self.clock(),task_id))
@@ -480,12 +546,15 @@ class DailyVideoResults:
             if row is None:
                 return
             row = dict(row)
+            task = c.execute('SELECT snapshot FROM tasks WHERE id=?', (row['task_id'],)).fetchone()
+            snapshot = json.loads(task['snapshot'])
             c.execute("UPDATE daily_video_results SET state='UPLOADING' WHERE task_id=?", (row['task_id'],))
         try:
             # Official synchronous SDK streams this handle via MultipartEncoder.
             # Neither a database transaction nor the event/card mutex spans I/O.
+            extension = '.mov' if expected_video_mime(snapshot) == 'video/quicktime' else '.mp4'
             with self._open(row) as source:
-                key = transport.upload_video(source, 'Poe-' + row['task_id'][:12] + '.mp4')
+                key = transport.upload_video(source, 'Poe-' + row['task_id'][:12] + extension)
             require(valid_identifier(key), 'FEISHU_FILE_RECEIPT_UNVERIFIED')
         except Exception as error:
             code = error.code if isinstance(error, BridgeError) else 'DAILY_VIDEO_UPLOAD_UNCERTAIN'

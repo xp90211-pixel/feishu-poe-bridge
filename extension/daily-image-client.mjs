@@ -11,7 +11,7 @@ const transient=new Set(['DAILY_IMAGE_PUBLIC_LINK_NETWORK_WAIT','DAILY_IMAGE_NET
 export async function receiveOriginalImage(client,offer,borrowed=null,{cleanupOnly=false}={}) {
   const chunkBytes=chunkSize(client.chunkBytes);
   const {transfer_id,job,binding,position,image}=offer;
-  if(!/^[0-9a-f]{32}$/.test(transfer_id??'') || job?.model?.profile!=='sunburst-image-v1'
+  if(!/^[0-9a-f]{32}$/.test(transfer_id??'') || !['sunburst-image-v1','sunburst-26-image-v1'].includes(job?.model?.profile)
     || !Number.isSafeInteger(position) || position<0 || !same(Boolean(borrowed),offer.borrowed))
     throw fail('DAILY_IMAGE_READ_INVALID');
   if(cleanupOnly && !offer.reader)throw fail('DAILY_IMAGE_READER_CREATION_UNCONFIRMED');

@@ -126,6 +126,38 @@ class GateTests(unittest.TestCase):
         with self.assertRaisesRegex(BridgeError, 'CHECK_CHANGED'):
             self.f.call('login_report', check_id=token, report=report())
 
+    def test_browser_security_failure_preserves_diagnostics_without_claim_or_restart(self):
+        self.f.f.start()
+        before = self.f.f.row('SELECT * FROM tasks')
+        value = report(ok=False, code='HEADLESS_LOGIN_BROWSER_SECURITY_PAGE',
+                       signed_in_ui_verified=False, document_id=None, observations=0)
+        result = self.login(value)
+        self.assertFalse(result['login_ready'])
+        self.assertFalse(result['shutdown_safe'])
+        with self.f.f.store.connect() as c:
+            state = read_health(c)
+        self.assertEqual(state['state'], 'REVIEW_REQUIRED')
+        self.assertEqual(state['check'], {'poe_visited': True, 'window_closed': True,
+                                        'document_id': None, 'observations': 0})
+        with self.assertRaisesRegex(BridgeError, 'LOGIN_PROOF_REQUIRED'):
+            self.f.call('poll', tab_id=17)
+        with self.assertRaisesRegex(BridgeError, 'SHUTDOWN_NOT_PERMITTED'):
+            self.f.call('headless_shutdown')
+        self.assertEqual(before, self.f.f.row('SELECT * FROM tasks'))
+        self.host.close()
+        with self.f.f.store.connect() as c:
+            self.assertEqual(read_health(c), state)
+
+    def test_failed_probe_keeps_cleanup_failure_separate_from_page_failure(self):
+        self.login(report(ok=False, code='HEADLESS_LOGIN_PAGE_READ_FAILED', window_closed=False,
+                          cleanup_code='HEADLESS_LOGIN_CLEANUP_UNCONFIRMED'))
+        with self.f.f.store.connect() as c:
+            state = read_health(c)
+        self.assertEqual(state['code'], 'HEADLESS_LOGIN_PAGE_READ_FAILED')
+        self.assertEqual(state['check']['cleanup_code'], 'HEADLESS_LOGIN_CLEANUP_UNCONFIRMED')
+        self.assertFalse(state['check']['window_closed'])
+        self.assertFalse(state['shutdown_safe'])
+
     def test_existing_topic_keeps_original_context_across_browser_change(self):
         topic=self.f.f.start()
         self.login()

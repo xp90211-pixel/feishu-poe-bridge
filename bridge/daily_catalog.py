@@ -30,9 +30,22 @@ PARAMETER_PROFILES = {
     'claude-opus-v1': ('Claude-Opus-5.5', {
         'web_search': [False, True], 'reasoning_effort': ['low', 'medium', 'high', 'xhigh', 'max'],
         'show_reasoning': [False, True]}),
+    # Exact native controls observed on the logged-in pages, 2026-10-14.
+    'gemini-argon-v1': ('Gemini-4-Argon', {
+        'web_search': [False, True], 'thinking_level': ['low', 'medium', 'high']}),
+    'muse-wonder-v1': ('Muse-Wonder-1.0', {
+        'reasoning_effort': ['minimal', 'low', 'medium', 'high', 'xhigh']}),
+    'claude-sonnet-v1': ('Claude-Sonnet-5.5', {
+        'web_search': [False, True], 'reasoning_effort': ['low', 'medium', 'high', 'xhigh', 'max'],
+        'show_reasoning': [False, True]}),
     'sunburst-image-v1': ('GPT-Image-2.5-Sunburst', {
         'aspect_ratio': ['auto', '1024x1024', '1536x1024', '1024x1536'],
         'quality': ['auto', 'low', 'medium', 'high', 'xhigh', 'max']}),
+    # Exact controls observed in the logged-in dedicated Chrome, 2026-11-06.
+    'sunburst-26-image-v1': ('GPT-Image-2.6-Sunburst', {
+        'aspect_ratio': ['auto', '1024x1024', '1536x1024', '1024x1536'],
+        'quality': ['auto', 'low', 'medium', 'high', 'xhigh', 'max'],
+        'complexity': ['low', 'medium', 'high']}),
     # Observed controls for the versioned video adapter. Generation also needs
     # the output migration and a matching live gateway/Native capability.
     'omni-video-v1': ('Gemini-Omni-1.1-Flash', {
@@ -41,7 +54,51 @@ PARAMETER_PROFILES = {
     'omni-video-v2': ('Gemini-Omni-1.1-Flash', {
         'task': ['Auto', 'Use references'], 'resolution': ['360p', '720p', '1080p', '4K'],
         'aspect_ratio': ['16:9', '9:16']}),
+    # Exact logged-in 1.2 controls observed 2026-11-06. The older profiles
+    # remain bound to 1.1; no frozen conversation is upgraded in place.
+    'omni-12-video-v1': ('Gemini-Omni-1.2-Flash', {
+        'task': ['Auto', 'Use references'], 'resolution': ['360p', '720p', '1080p', '4K'],
+        'aspect_ratio': ['16:9', '9:16']}),
+    'omni-12-video-v2': ('Gemini-Omni-1.2-Flash', {
+        'task': ['Auto', 'Use references', 'First and last frame (2 images)', 'Extend scene'],
+        'resolution': ['360p', '720p', '1080p', '4K'], 'aspect_ratio': ['16:9', '9:16']}),
+    'seedance-25-el-video-v1': ('Seedance-2.5-EL', {
+        'task': ['Auto', 'Text-to-Video', 'First Frame', 'First + Last Frame', 'Multimodal Reference'],
+        'resolution': ['480p', '720p', '1080p'],
+        'aspect_ratio': ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16'],
+        'duration': [str(seconds) for seconds in range(4, 31)],
+        'generate_audio': [False, True]}),
+    # V1 snapshots retain their five-field contract and fixed advanced values.
+    # Text fields preserve the entered string, including integer seed precision.
+    'seedance-25-el-video-v2': ('Seedance-2.5-EL', {
+        'task': ['Auto', 'Text-to-Video', 'First Frame', 'First + Last Frame', 'Multimodal Reference'],
+        'draft': ['off', 'draft', 'final'],
+        'resolution': ['480p', '720p', '1080p'],
+        'aspect_ratio': ['auto', '21:9', '16:9', '4:3', '1:1', '3:4', '9:16'],
+        'custom': [False, True],
+        'duration': [str(seconds) for seconds in range(4, 31)],
+        'generate_audio': [False, True],
+        'format': ['mp4', 'mov'],
+        'seed': {'type': 'text', 'format': 'integer'},
+        'negative': {'type': 'text'}}),
 }
+
+
+def parameter_value_supported(spec, value):
+    """Validate a catalog field without coercing its frozen value."""
+    if spec.get('type') == 'text':
+        return (type(value) is str and re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f]',value) is None
+                and (spec.get('format') != 'integer'
+                or value == '' or re.fullmatch(r'-?[0-9]+', value) is not None))
+    return any(type(value) is type(option) and value == option for option in spec.get('options', ()))
+
+
+def model_option_label(model):
+    suffix = {'GPT-5.4-Nano': '（仅调试用低级模型，请使用列表内其他高阶模型）',
+              'Gemini-Omni-1.2-Flash': '（视频模型）',
+              'Seedance-2.5-EL': '（非官方视频模型）',
+              'GPT-Image-2.6-Sunburst': '（图片模型）'}.get(model['id'], '')
+    return model['id'] + suffix
 
 
 class DailyCatalog:
@@ -65,12 +122,20 @@ class DailyCatalog:
             if profile and (mid != profile[0] or set(params) != set(profile[1])):
                 raise BridgeError('DAILY_PARAMETERS_UNVERIFIED')
             for name, spec in params.items():
+                supported = profile[1][name]
+                if isinstance(supported, dict):
+                    if (type(spec) is not dict or set(spec) != set(supported) | {'default'}
+                            or any(spec[key] != value for key, value in supported.items())
+                            or not parameter_value_supported(spec, spec.get('default'))):
+                        raise BridgeError('DAILY_PARAMETERS_UNVERIFIED')
+                    continue
                 if (not isinstance(spec, dict)
                         or not isinstance(spec.get('options'), list) or not spec['options']
                         or not all(type(x) in (str, bool) for x in spec['options'])
+                        or type(spec.get('hidden', False)) is not bool
+                        or (spec.get('hidden') and len(spec['options']) != 1)
                         or not any(type(spec.get('default')) is type(x) and spec['default'] == x for x in spec['options'])):
                     raise BridgeError('DAILY_CATALOG_INVALID')
-                supported = profile[1][name]
                 if not all(any(type(x) is type(y) and x==y for y in supported) for x in spec['options']):
                     raise BridgeError('DAILY_PARAMETERS_UNVERIFIED')
             self.entries[mid] = json.loads(json.dumps(entry))
@@ -107,6 +172,22 @@ class DailyCatalog:
         if type(values) is not dict or set(values) != set(model['parameters']):
             raise BridgeError('MODEL_PARAMETERS_INVALID')
         for key, value in values.items():
-            if not any(type(value) is type(option) and value == option for option in model['parameters'][key]['options']):
+            if not parameter_value_supported(model['parameters'][key], value):
                 raise BridgeError('MODEL_PARAMETERS_INVALID')
         return dict(values)
+
+    def parse_form(self, model_id, raw):
+        """Feishu form inputs are raw strings; select values retain JSON typing."""
+        model = self.get(model_id)
+        specs = model['parameters']
+        visible = {key for key, spec in specs.items() if not spec.get('hidden')}
+        if (type(raw) is not dict or not visible <= set(raw) <= set(specs)
+                or any(type(v) is not str for v in raw.values())):
+            raise BridgeError('MODEL_PARAMETERS_INVALID')
+        try:
+            values = {key: spec['default'] for key, spec in specs.items() if spec.get('hidden')}
+            values.update({key: value if specs[key].get('type') == 'text' else json.loads(value)
+                           for key, value in raw.items()})
+        except (ValueError, TypeError):
+            raise BridgeError('MODEL_PARAMETERS_INVALID') from None
+        return self.validate(model_id, values)

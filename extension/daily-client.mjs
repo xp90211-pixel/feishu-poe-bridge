@@ -8,13 +8,15 @@ import {ResultCheck,IMAGE_READER_CAPABILITY} from './daily-result-check.mjs';
 import {receiveOriginalImage} from './daily-image-client.mjs';
 import {closeWaitPages,RESULT_CLOSE_CAPABILITY} from './daily-wait-close.mjs';
 import {LEGACY_CHUNK_BYTES,MAX_CHUNK_BYTES,TRANSFER_CAPABILITY,base64Limit} from './daily-transfer.mjs';
+import {expectedDailyVideoMime} from './daily-video.mjs';
 const ORIGIN={origins:['https://poe.com/*']};
 const CODE=/^[A-Z][A-Z0-9_]{0,95}$/;
 const fail=code=>Object.assign(new Error(code),{code});
 const safe=error=>typeof error?.code==='string'&&CODE.test(error.code)?error.code:'DAILY_CLIENT_FAILED';
 const allowed=url=>typeof url==='string'&&/^https:\/\/poe\.com\/(?:[A-Za-z0-9_.-]{1,100}|chat\/[A-Za-z0-9]{8,64})$/.test(url);
-const isVideo=job=>['omni-video-v1','omni-video-v2'].includes(job.model.profile);
-const isImage=job=>job.model.profile==='sunburst-image-v1';
+const isVideo=job=>['omni-video-v1','omni-video-v2','omni-12-video-v1','omni-12-video-v2','seedance-25-el-video-v1','seedance-25-el-video-v2'].includes(job.model.profile);
+const isSeedanceDraft=job=>job.model.profile==='seedance-25-el-video-v2'&&job.parameters.draft==='draft';
+const isImage=job=>['sunburst-image-v1','sunburst-26-image-v1'].includes(job.model.profile);
 const PENDING_REASONS={
   prepare:new Set(['panel_absent','panel_initial','parameter_readback','panel_closing']),
   verify_parameters:new Set(['panel_absent','panel_initial','panel_closing']),
@@ -82,7 +84,7 @@ export class DailyNativeClient {
     });
     const hello=await this.request('hello',{video_capability:'omni-mp4-v1',reference_capability:'omni-reference-v1',
       recovery_capability:'omni-result-recovery-v1',link_capability:'omni-link-v1',wait_capability:'daily-result-wait-v1',
-      models_capability:'daily-models-20260923-v1',
+      models_capability:'daily-models-20261106-v4',
       prebind_capability:'daily-prebind-cleanup-v1',
       close_capability:RESULT_CLOSE_CAPABILITY,
       image_capability:IMAGE_READER_CAPABILITY,
@@ -514,6 +516,10 @@ export class DailyNativeClient {
     const task_id=this.job.task_id;
     if(!this.closeAvailable)throw fail('DAILY_WAIT_CLOSE_UPGRADE_REQUIRED');
     if(!recorded)await this.verifyWaitOriginal(binding);
+    if(!recorded && isSeedanceDraft(this.job)) {
+      const wait=await this.request('wait_draft_ready',{task_id,reader:checker.reader,binding,draft_id:result.draft_id??null});
+      if(wait.recorded!==true)throw fail('DAILY_VIDEO_DRAFT_ID_UNVERIFIED');
+    }
     if(!recorded&&isVideo(this.job)&&result.available===false){
       await this.receiveReaderVideo(checker,binding,result.video);
     }else if(!recorded){
@@ -612,7 +618,7 @@ export class DailyNativeClient {
       }
       if(result?.complete&&(checker||result.submitted)){
         const value=JSON.stringify([result.chat_url??binding?.url,result.question_id??binding?.question_id,
-          result.answer_id??binding?.answer_id,result.answer,result.video,result.url]);
+          result.answer_id??binding?.answer_id,result.answer,result.video,result.url,result.draft_id]);
         stable=value===last?stable+1:1;last=value;
         if(stable>=3){
           if(checker){await this.finishFromReader(checker,binding,result);return null;}
@@ -686,7 +692,10 @@ export class DailyNativeClient {
   async deliverObserved(answer,permit){
     const context=()=>({task_id:this.job.task_id,tab_id:this.tab,document_id:this.documentId});
     if(isVideo(this.job)){
-      if(answer.result_type!=='video'||answer.video?.mime!=='video/mp4')throw fail('DAILY_VIDEO_RESULT_UNVERIFIED');
+      if(answer.result_type!=='video'||answer.video?.mime!==expectedDailyVideoMime(this.job))throw fail('DAILY_VIDEO_RESULT_UNVERIFIED');
+      if(isSeedanceDraft(this.job) && (await this.request('video_draft_ready',{...context(),permit,
+        question_id:answer.question_id,answer_id:answer.answer_id,draft_id:answer.draft_id??null})).recorded!==true)
+        throw fail('DAILY_VIDEO_DRAFT_ID_UNVERIFIED');
       const started=await this.request('video_begin',{...context(),permit,question_id:answer.question_id,
         answer_id:answer.answer_id,declared_size:null});
       if(!/^[0-9a-f]{32}$/.test(started.transfer_id??''))throw fail('DAILY_NATIVE_RESPONSE_INVALID');

@@ -135,8 +135,8 @@ def cancel(c, config, value, request_id, now):
 def terminal_receipt(c, config, request_id):
     require(matches(TOKEN, request_id), 'DAILY_MAINTENANCE_REQUEST_CHANGED')
     rows = c.execute('SELECT previous_state FROM review_audit WHERE object_type=? AND object_id=? '
-                     'AND decision IN (?,?,?)', (KEY, request_id, 'cancel-before-reload',
-                     'release-after-live-verification', 'recover-verified-live-worker')).fetchall()
+                     'AND decision IN (?,?,?,?)', (KEY, request_id, 'cancel-before-reload',
+                     'release-after-live-verification', 'recover-verified-live-worker', 'release-after-verified-normal-exit')).fetchall()
     require(len(rows) == 1, 'DAILY_MAINTENANCE_AUDIT_REQUIRED')
     value = json.loads(rows[0][0])
     require(value.get('state') in TERMINAL and value.get('request_id') == request_id,
@@ -271,6 +271,37 @@ def live(c, config, launch, now):
     return gateway, worker, browser
 
 
+def accept_loaded_build_for_abort(c, config, launch, value, request_id, expected_build, now):
+    """Accept a proven update's actual build only to drain a failed deployment.
+
+    The original requested build and reload intent remain in the audit. This
+    grants no second reload and cannot release the browser for daily claims.
+    Completion must verify a fresh live worker and request normal shutdown.
+    """
+    require(value.get('request_id') == request_id and value.get('state') == 'RELOAD_REQUESTED'
+            and not value.get('failed_deployment_build'), 'DAILY_MAINTENANCE_ABORT_NOT_PERMITTED')
+    gateway, native = (read(c, key) for key in ('daily_gateway', 'daily_native'))
+    worker = validate_worker(native.get('maintenance'))
+    bound(value, config, {'launch_id': launch['launch_id'], 'browser_pid': launch['pid']}, gateway.get('run_id'))
+    require(gateway.get('state') == 'RUNNING' and gateway.get('connected') is True
+            and native.get('state') in ('CONNECTED', 'CLOSED')
+            and native.get('gateway_run_id') == gateway.get('run_id')
+            and type(gateway.get('heartbeat')) in (int, float) and 0 <= now-gateway['heartbeat'] < 8
+            # A mismatched worker disconnects immediately, then reconnects on
+            # its one-minute alarm. No stale/browser-restart inference allowed.
+            and type(native.get('heartbeat')) in (int, float) and 0 <= now-native['heartbeat'] < 90
+            and worker['worker_id'] != value['previous_worker_id']
+            and worker['reloaded_request_id'] == request_id
+            and worker['build'] == expected_build != value['expected_build'],
+            'DAILY_MAINTENANCE_WRONG_BUILD_UNCONFIRMED')
+    require(audited(c, value, 'reload-intent') == value, 'DAILY_MAINTENANCE_AUDIT_REQUIRED')
+    idle(c)
+    aborted = {**value, 'failed_deployment_build': value['expected_build'],
+               'expected_build': expected_build, 'abort_worker': worker, 'abort_at': now}
+    record(c, aborted, 'accept-observed-build-for-abort', now)
+    return aborted
+
+
 def verify_process(root, config, launch):
     from .headless_chrome import inventory, owned_processes, split_commandline, validate_metadata, verify_native_browser
     validate_metadata(root, config, normal=False)
@@ -287,6 +318,8 @@ def summary(value):
             'live_rechecked': False,
             'request_id': value.get('request_id'), 'state': value.get('state'),
             'expected_build': value.get('expected_build'),
+            **({'deployment_aborted': True, 'failed_deployment_build': value['failed_deployment_build']}
+               if value.get('failed_deployment_build') else {}),
             'reload_verified': value.get('state') in ('VERIFIED', 'COMPLETE'),
             'normal_exit_verified': False, 'normal_exit_requested': value.get('quiesce_requested', False),
             'maintenance_hold': bool(value and value['state'] not in TERMINAL),
@@ -298,6 +331,37 @@ def summary(value):
                                 'RELOAD_REQUESTED': 'original-context-attestation-only'}.get(value.get('state'))}
 
 
+def complete_aborted_exit(root, store, config, request_id, now):
+    """Close a verified failed deployment after actual normal browser exit.
+
+    No login success is inferred. The original login failure remains available
+    to the separate, explicit startup recovery flow.
+    """
+    from .headless_chrome import owned_processes, validate_metadata
+    from .lock import ProcessLock
+    require(config and config.get('mode') == 'headless', 'DAILY_HEADLESS_NOT_ACTIVE')
+    require(not owned_processes(config), 'DAILY_HEADLESS_PROFILE_BUSY')
+    validate_metadata(root, config)
+    with ProcessLock(root / '.local/gateway.lock'), store.transaction() as c:
+        idle(c)
+        value = read(c)
+        require(value.get('request_id') == request_id and value.get('failed_deployment_build')
+                and value.get('state') == 'VERIFIED', 'DAILY_MAINTENANCE_ABORT_NOT_PERMITTED')
+        same_configuration(value, config)
+        require(audited(c, value, 'new-worker-update-observed') == value,
+                'DAILY_MAINTENANCE_AUDIT_REQUIRED')
+        native = read(c, 'daily_native')
+        require(native.get('state') == 'CLOSED' and native.get('gateway_run_id') == value['gateway_run_id']
+                and validate_worker(native.get('maintenance'))['build'] == value['expected_build'],
+                'DAILY_MAINTENANCE_CONNECTION_NOT_CLOSED')
+        require(read(c, 'daily_gateway').get('state') in ('CLOSED', 'FAILED'),
+                'DAILY_MAINTENANCE_GATEWAY_NOT_CLOSED')
+        value = {**value, 'state': 'COMPLETE', 'completed_at': now, 'quiesce_requested': True,
+                 'completion_mode': 'complete-aborted-exit', 'aborted_normal_exit_verified': True}
+        record(c, value, 'release-after-verified-normal-exit', now)
+    return {**summary(value), 'normal_exit_verified': True, 'live_rechecked': False}
+
+
 def command(root, mode, *, request_id=None, expected_build=None, quiesce=False, clock=time.time):
     from .daily_startup import read_json, settings
     root = Path(root).resolve()
@@ -306,8 +370,10 @@ def command(root, mode, *, request_id=None, expected_build=None, quiesce=False, 
     if mode == 'status':
         with closing(store.connect()) as c:
             return {**summary(read(c)), 'live_rechecked': False}
-    require(mode in ('prepare', 'reload', 'complete', 'cancel', 'recover'), 'DAILY_MAINTENANCE_MODE_INVALID')
+    require(mode in ('prepare', 'reload', 'complete', 'cancel', 'recover', 'abort-build', 'complete-aborted-exit'), 'DAILY_MAINTENANCE_MODE_INVALID')
     with ProcessLock(root / '.local/daily-headless-lifecycle.lock'), ProcessLock(root / '.local/daily-startup-config.lock'):
+        if mode == 'complete-aborted-exit':
+            return complete_aborted_exit(root, store, settings(root), request_id, clock())
         if mode == 'cancel':
             with store.transaction() as c:
                 return summary(cancel(c, settings(root), read(c), request_id, clock()))
@@ -329,8 +395,13 @@ def command(root, mode, *, request_id=None, expected_build=None, quiesce=False, 
         verify_process(root, config, launch)
         with store.transaction() as c:
             idle(c)
+            if mode == 'abort-build':
+                value = accept_loaded_build_for_abort(c, config, launch, read(c), request_id, expected_build, clock())
+                return {**summary(value), 'deployment_aborted': True, 'shutdown_required': True}
             gateway, worker, browser = live(c, config, launch, clock())
             value = read(c)
+            if mode in ('complete', 'recover') and value.get('failed_deployment_build'):
+                require(quiesce, 'DAILY_MAINTENANCE_ABORT_REQUIRES_SHUTDOWN')
             if mode == 'prepare' and (not value or value['state'] in TERMINAL):
                 value = {'state': 'HELD', 'request_id': uuid.uuid4().hex, 'configuration': config,
                          'binding_id': config['binding_id'], 'extension_id': config['extension_id'],
@@ -431,7 +502,7 @@ def main():
     import argparse
     from .domain import BridgeError
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=['status', 'prepare', 'reload', 'finish', 'complete', 'cancel', 'recover'])
+    parser.add_argument('mode', choices=['status', 'prepare', 'reload', 'finish', 'complete', 'cancel', 'recover', 'abort-build', 'complete-aborted-exit'])
     parser.add_argument('--request-id')
     parser.add_argument('--expect-build')
     parser.add_argument('--quiesce', action='store_true', help='finish/complete/recover: request the existing normal shutdown')

@@ -27,6 +27,15 @@ class AnswerWaitTests(unittest.TestCase):
             from bridge.daily_video_results import SCHEMA, DailyVideoResults, CAPABILITY
             with self.f.f.store.transaction() as c:c.executescript(SCHEMA)
             video_fixture.promote_synthetic_record(self.f.f,{'id':self.task},self.topic)
+            if self._testMethodName.startswith('test_video_mov_'):
+                with self.f.f.store.transaction() as c:
+                    snap=json.loads(c.execute('SELECT snapshot FROM tasks WHERE id=?',(self.task,)).fetchone()[0])
+                    snap['model']={'id':'Seedance-2.5-EL','url':'https://poe.com/Seedance-2.5-EL',
+                                   'profile':'seedance-25-el-video-v2','parameters':{}}
+                    snap['parameters']={'task':'Auto','format':'mov'}
+                    c.execute('UPDATE tasks SET snapshot=? WHERE id=?',(json.dumps(snap),self.task))
+                    c.execute('UPDATE daily_sessions SET model=?,parameters=? WHERE id=?',
+                              (json.dumps(snap['model']),json.dumps(snap['parameters']),self.topic['id']))
             self.host.job['snapshot']=json.loads(self.f.f.store.task(self.task)['snapshot'])
             self.host.video_results=DailyVideoResults(self.f.f.store,clock=lambda:self.now)
             self.host.video_capability=CAPABILITY
@@ -138,6 +147,30 @@ class AnswerWaitTests(unittest.TestCase):
         with self.assertRaises(BridgeError):self.call('wait_video_begin',task_id=self.task,reader=reader,proof=proof)
         self.receipts_sent();self.close_pages();self.call('wait_release',task_id=self.task)
         self.assertEqual(self.f.f.row("SELECT count(*) n FROM daily_outbox WHERE purpose='answer'")['n'],1)
+
+    def test_video_mov_reader_link_accepts_unavailable_decoder_metadata_only_with_frozen_type(self):
+        reader=self.reader();media={'mime':'video/quicktime','width':None,'height':None,'duration':None}
+        proof={'binding':self.binding,'video':media,
+               'url':'https://pfst.cf2.poecdn.net/base/video/synthetic-mov?pmaid=123',
+               'checked_at_ms':int(self.now*1000)}
+        for invalid in ({**media,'mime':'video/mp4'}, {**media,'width':640},
+                        {**media,'duration':0}, {**media,'width':True,'height':True,'duration':1}):
+            with self.assertRaisesRegex(BridgeError,'RESULT_UNVERIFIED'):
+                self.call('wait_complete',task_id=self.task,reader=reader,proof={**proof,'video':invalid})
+        self.call('wait_complete',task_id=self.task,reader=reader,proof=proof)
+        self.assertEqual(self.saved()['proof'],proof)
+        self.assertEqual(self.f.f.row('SELECT state FROM tasks WHERE id=?',(self.task,))['state'],'SUCCEEDED')
+        self.assertEqual(self.f.f.row("SELECT count(*) n FROM daily_outbox WHERE purpose='video_link'")['n'],1)
+        with self.assertRaises(BridgeError):self.call('wait_complete',task_id=self.task,reader=reader,proof=proof)
+
+    def test_video_mov_reader_download_retains_original_binding(self):
+        reader=self.reader();proof={'binding':self.binding,
+            'video':{'mime':'video/quicktime','width':None,'height':None,'duration':None}}
+        transfer=self.call('wait_video_begin',task_id=self.task,reader=reader,proof=proof)['transfer_id']
+        self.call('wait_video_chunk',task_id=self.task,reader=reader,transfer_id=transfer,offset=0,data='YWJj')
+        self.call('wait_video_end',task_id=self.task,reader=reader,transfer_id=transfer,size=3)
+        self.assertEqual(self.saved()['state'],'DELIVERING')
+        self.assertEqual(self.saved()['binding'],self.binding)
 
     def test_7200_seconds_heartbeats_renew_lease_and_finish_once(self):
         for _ in range(120):

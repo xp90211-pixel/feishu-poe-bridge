@@ -45,6 +45,8 @@ class Response(io.BytesIO):
 
 
 class DailyImageResultsTests(unittest.TestCase):
+    image_model_id = IMAGE_MODEL
+
     def setUp(self):
         self.f = fixtures.DailyServiceTests(); self.f.setUp(); self.addCleanup(self.f.doCleanups)
         self.root = Path(self.f.tmp.name)
@@ -54,11 +56,11 @@ class DailyImageResultsTests(unittest.TestCase):
         self.f.service = DailyService(self.f.store, self.f.catalog, app_id='app', tenant_key='tenant')
         self.backup = migrate_image_results(self.root)
         self.job, self.topic, self.permit = video_record(self.f)
-        self.model = next(x for x in json.loads(Path('config/models.example.json').read_text()) if x['id'] == IMAGE_MODEL)
+        self.model = next(x for x in json.loads(Path('config/models.example.json').read_text()) if x['id'] == self.image_model_id)
         self.model['enabled'] = True
         with self.f.store.transaction() as c:
             snapshot = json.loads(self.f.store.task(self.job['id'])['snapshot'])
-            snapshot.update(model=self.model, parameters=DailyCatalog([self.model]).defaults(IMAGE_MODEL), image_delivery='link')
+            snapshot.update(model=self.model, parameters=DailyCatalog([self.model]).defaults(self.image_model_id), image_delivery='link')
             c.execute('UPDATE tasks SET snapshot=? WHERE id=?', (encoded(snapshot), self.job['id']))
             c.execute('UPDATE daily_sessions SET model=?,parameters=? WHERE id=?', (encoded(self.model), encoded(snapshot['parameters']), self.topic['id']))
         self.now = 1000
@@ -125,6 +127,8 @@ class DailyImageResultsTests(unittest.TestCase):
         self.mids = self.complete(2)
         for _ in range(2): self.results.poll_once(self.transport)
         self.f.deliver()
+        link = json.loads(self.row('SELECT content FROM outbox WHERE id=?',(self.mids[0],))['content'])['text']
+        self.assertTrue(link.startswith(f'[Poe / {self.image_model_id}] 第1张原图\n'))
         self.assertTrue(self.original()['ok'])
         self.assertTrue(self.original()['ok'])
         self.drain_files(2)
@@ -342,7 +346,7 @@ class DailyImageResultsTests(unittest.TestCase):
                       (second['task_id'], image_source()))
             mid = _new_delivery(c, self.topic, second['task_id'], 0, 'link', self.now)
             c.execute("UPDATE outbox SET state='PENDING',content=? WHERE id=?",
-                      (encoded({'text':image_link_text(0, image_source())}), mid))
+                      (encoded({'text':image_link_text(0, image_source(), self.model['id'])}), mid))
             c.execute("UPDATE daily_image_deliveries SET state='STAGED' WHERE outbox_id=?", (mid,))
         self.f.deliver()
         self.assertEqual(self.referenced_original()['code'], 'DAILY_IMAGE_REFERENCE_AMBIGUOUS')
@@ -496,6 +500,13 @@ class DailyImageResultsTests(unittest.TestCase):
         self.assertEqual(len(requests), 1)
 
 
+class LegacyImageCompatibilityTests(unittest.TestCase):
+    def test_retired25_originals_keep_their_model_label_and_do_not_generate_again(self):
+        f=DailyImageResultsTests();f.image_model_id='GPT-Image-2.5-Sunburst'
+        f.setUp();self.addCleanup(f.doCleanups)
+        f.test_links_then_bound_originals_deliver_all_without_new_generation()
+
+
 class DailyImageInputCardTests(unittest.TestCase):
     def setUp(self):
         import copy
@@ -549,6 +560,23 @@ class DailyImageInputCardTests(unittest.TestCase):
         second=self.f.row('SELECT snapshot FROM tasks WHERE id=?',(result['task_id'],))
         self.assertEqual(json.loads(second['snapshot'])['image_delivery'],'link')
 
+    def test_retiring25_preserves_its_active_topic_and_frozen_queue(self):
+        old=dict(next(x for x in json.loads(Path('config/models.example.json').read_text()) if x['id']=='GPT-Image-2.5-Sunburst'),enabled=True)
+        current=self.f.catalog
+        self.f.catalog=DailyCatalog([old]);self.f.service.catalog=self.f.catalog
+        topic=self.f.start(text='old image topic');original=self.f.row('SELECT * FROM tasks')
+        before=self.f.row('SELECT model,parameters,poe_url FROM daily_sessions WHERE id=?',(topic['id'],))
+        self.f.catalog=current;self.f.service.catalog=current
+        self.assertEqual(self.f.service.accept_card(self.f.callback(topic['id'],'default'))['toast']['type'],'error')
+        result=self.f.message('continue original image',thread_id=topic['thread_id'])
+        self.assertEqual(result['code'],'QUEUED')
+        snap=json.loads(self.f.row('SELECT snapshot FROM tasks WHERE id=?',(result['task_id'],))['snapshot'])
+        self.assertEqual(snap['model'],json.loads(before['model']))
+        self.assertEqual(snap['parameters'],json.loads(before['parameters']))
+        self.assertNotIn('complexity',snap['parameters'])
+        self.assertEqual(self.f.row('SELECT * FROM tasks WHERE id=?',(original['id'],)),original)
+        self.assertEqual(self.f.row('SELECT model,parameters,poe_url FROM daily_sessions WHERE id=?',(topic['id'],)),before)
+
     def test_explicit_link_button_overrides_text_request_and_render_agrees(self):
         sid=self.draft('画一张图，请发送原图。')
         first=self.f.service.accept_card(self.f.callback(sid,'status'))
@@ -597,7 +625,7 @@ class DailyImageInputCardTests(unittest.TestCase):
         form=next(e for e in saved['elements'] if e['tag']=='form')
         choice=next(e for e in form['elements'] if e.get('value',{}).get('action')=='image_delivery')
         self.assertEqual(choice['action_type'],'form_submit')
-        selected={'aspect_ratio':'1536x1024','quality':'medium'}
+        selected={'aspect_ratio':'1536x1024','quality':'medium','complexity':'medium'}
         callback=self.choose(sid,'file')
         callback['event']['action']['form_value']={k:json.dumps(v) for k,v in selected.items()}
         result=self.f.service.accept_card(callback)

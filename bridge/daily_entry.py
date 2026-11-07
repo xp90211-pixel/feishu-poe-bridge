@@ -62,6 +62,7 @@ def main(argv=None):
     sub.add_parser('migrate-video',help='Idle-only video output migration with a verified backup')
     sub.add_parser('migrate-images',help='Idle-only generated-image output migration with a verified backup')
     sub.add_parser('migrate-image-browser',help='Idle-only original image browser transport migration with backup')
+    sub.add_parser('migrate-seedance-drafts',help='Idle-only exact Seedance draft binding migration with backup')
     run=sub.add_parser('run')
     run.add_argument('--non-interactive',action='store_true',help='Require an existing local credential')
     stop=sub.add_parser('stop',help='Gracefully stop the current idle daily service')
@@ -146,6 +147,11 @@ def main(argv=None):
             from .daily_image_browser import migrate_browser_images
             backup=migrate_browser_images(root)
             print('DAILY_IMAGE_BROWSER_MIGRATED_WITH_BACKUP' if backup else 'DAILY_IMAGE_BROWSER_ALREADY_MIGRATED')
+        elif args.action=='migrate-seedance-drafts':
+            load_daily_config(root)
+            from .daily_seedance_drafts import migrate_seedance_drafts
+            backup=migrate_seedance_drafts(root)
+            print('DAILY_SEEDANCE_DRAFTS_MIGRATED_WITH_BACKUP' if backup else 'DAILY_SEEDANCE_DRAFTS_ALREADY_MIGRATED')
         elif args.action=='migrate-images':
             load_daily_config(root)
             from .daily_image_results import migrate_image_results

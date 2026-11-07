@@ -93,6 +93,43 @@ class LogonTaskTests(unittest.TestCase):
                 change(self.root, 'Run')
         self.assertEqual(invoke.call_count, 1)
 
+    def test_v4_runs_at_normal_priority_and_rejects_changed_or_duplicate_priority(self):
+        self.assertIn('<Priority>5</Priority>', self.xml)
+        for value in ('0', '1', '7', '10'):
+            with self.subTest(value=value):
+                changed = self.xml.replace('<Priority>5</Priority>', f'<Priority>{value}</Priority>')
+                self.assertFalse(matches(self.root, self.sid, changed, {'Settings/Priority': '5'}))
+        duplicate = self.xml.replace('</Settings>', '<Priority>5</Priority></Settings>')
+        self.assertFalse(matches(self.root, self.sid, duplicate))
+
+    def test_omitted_priority_requires_typed_com_value_for_current_and_legacy_tasks(self):
+        for revision, priority in ((1, '7'), (2, '7'), (3, '7'), (4, '5')):
+            with self.subTest(revision=revision):
+                xml = definition(self.root, self.sid, revision=revision)
+                xml = xml.replace(f'<Priority>{priority}</Priority>', '')
+                self.assertFalse(matches(self.root, self.sid, xml, revision=revision))
+                self.assertTrue(matches(self.root, self.sid, xml, {'Settings/Priority': priority}, revision=revision))
+                self.assertFalse(matches(self.root, self.sid, xml, {'Settings/Priority': '1'}, revision=revision))
+
+    def test_registered_v3_default_priority_is_owned_and_upgrade_preserves_disabled_state(self):
+        helper = self.root / 'scripts/daily-logon-task.ps1'
+        helper.parent.mkdir(); helper.write_text('# fixture')
+        legacy = definition(self.root, self.sid, revision=3, enabled=False).replace('<Priority>7</Priority>', '')
+        response = {'ok': True, 'present': True, 'enabled': False, 'user_sid': self.sid,
+                    'task_xml': legacy, 'contract': {'Settings/Priority': '7'}}
+        with patch('bridge.daily_logon_task.subprocess.run', return_value=Mock(returncode=0, stdout=json.dumps(response))):
+            before = invoke(self.root)
+        self.assertTrue(before['owned'])
+        self.assertFalse(before['matches'])
+        self.assertEqual(before['legacy_revision'], 3)
+        with patch('bridge.daily_logon_task.invoke', side_effect=[before, {**before, 'matches': True}]) as call:
+            change(self.root, 'Upgrade')
+        payload = call.call_args.args[2]
+        self.assertEqual(payload['expected_xml'], legacy)
+        self.assertTrue(matches(self.root, self.sid, payload['xml']))
+        self.assertIn('<Enabled>false</Enabled>', payload['xml'])
+        self.assertIn('<Priority>5</Priority>', payload['xml'])
+
     def test_restart_policy_requires_both_exact_bounded_fields(self):
         for old, new in (('<Count>3</Count>', '<Count>255</Count>'),
                          ('<Interval>PT1M</Interval>', '<Interval>PT1S</Interval>'),
@@ -146,6 +183,17 @@ class LogonTaskTests(unittest.TestCase):
         self.assertEqual(entry['code'],'DAILY_LOGIN_BOOTSTRAP_FAILED')
         self.assertEqual(entry['mode'],'scheduled')
         self.assertEqual(set(entry),{'at','pid','mode','code'})
+
+    def test_slow_scheduler_call_is_bounded_and_uncertain_actions_are_not_retried(self):
+        helper = self.root / 'scripts/daily-logon-task.ps1'
+        helper.parent.mkdir(); helper.write_text('# fixture')
+        for mode in ('Inspect', 'Install', 'Disable', 'Run'):
+            with self.subTest(mode=mode), patch('bridge.daily_logon_task.subprocess.run',
+                    side_effect=subprocess.TimeoutExpired('scheduler helper', 60)) as run:
+                with self.assertRaisesRegex(BridgeError, 'DAILY_LOGON_TASK_UNAVAILABLE'):
+                    invoke(self.root, mode, {'expected_xml': self.xml})
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(run.call_args.kwargs['timeout'], 60)
 
     def test_worker_entry_does_not_overwrite_scheduled_entry(self):
         script=Path(__file__).resolve().parents[1]/'scripts/daily-login.py'

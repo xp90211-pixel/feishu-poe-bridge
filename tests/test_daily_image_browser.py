@@ -27,7 +27,9 @@ class BrowserImageTests(unittest.TestCase):
         self.browser.finish(self.transfer,self.reader,65536)
 
     def setUp(self):
-        self.f=image_fixtures.DailyImageResultsTests();self.f.setUp();self.addCleanup(self.f.doCleanups)
+        self.f=image_fixtures.DailyImageResultsTests()
+        self.f.image_model_id=getattr(self,'image_model_id',self.f.image_model_id)
+        self.f.setUp();self.addCleanup(self.f.doCleanups)
         self.store=self.f.f.store
         with closing(self.store.connect()) as c:c.executescript(SCHEMA)
         self.now=1000
@@ -70,6 +72,13 @@ class BrowserImageTests(unittest.TestCase):
         self.f.f.deliver()
         self.assertEqual(self.row('SELECT state FROM outbox WHERE id=?',(self.mids[0],))['state'],'SENT')
         self.assertEqual(self.row('SELECT state FROM daily_image_reads')['state'],'CLOSED')
+        text=json.loads(self.row('SELECT content FROM outbox WHERE id=?',(self.mids[0],))['content'])['text']
+        self.assertTrue(text.startswith(f'[Poe / {self.f.image_model_id}] 第1张原图\n'))
+
+    def test_retired25_browser_delivery_keeps_its_original_model(self):
+        f=BrowserImageTests();f.image_model_id='GPT-Image-2.5-Sunburst'
+        f.setUp();self.addCleanup(f.doCleanups)
+        f.test_default_browser_head_success_sends_only_link_after_page_close()
 
     def test_additive_browser_migration_has_backup_is_idempotent_and_preserves_records(self):
         import sqlite3

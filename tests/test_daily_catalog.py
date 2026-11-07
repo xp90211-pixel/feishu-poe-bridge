@@ -15,9 +15,8 @@ class DailyCatalogTests(unittest.TestCase):
         expected = {
             'GPT-5.4-Nano': {'web_search', 'verbosity', 'reasoning_effort'},
             'Claude-Fable-5.1': {'web_search', 'reasoning_effort', 'show_reasoning'},
-            'Gemini-3.8-Flash': {'web_search', 'thinking_level'},
-            'Grok-4.6': {'web_search', 'reasoning_effort'},
-            'muse-spark-1-1': {'web_search', 'reasoning_effort'},
+            'Gemini-4-Argon': {'web_search', 'thinking_level'},
+            'Muse-Wonder-1.0': {'reasoning_effort'},
             'Grok-4.7': {'web_search', 'reasoning_effort'},
             'GPT-6-Astra': {'web_search', 'reasoning_effort'},
             'Claude-Opus-5.5': {'web_search', 'reasoning_effort', 'show_reasoning'},
@@ -50,6 +49,19 @@ class DailyCatalogTests(unittest.TestCase):
                     with self.assertRaises(BridgeError):
                         DailyCatalog([entry])
 
+    def test_sunburst26_complexity_is_distinct_from_the_frozen25_contract(self):
+        new = dict(next(m for m in self.models if m['id']=='GPT-Image-2.6-Sunburst'),enabled=True)
+        old = next(m for m in self.models if m['id']=='GPT-Image-2.5-Sunburst')
+        self.assertFalse(old['enabled'])
+        self.assertNotIn('complexity',old['parameters'])
+        self.assertEqual(new['parameters']['complexity'],{'options':['low','medium','high'],'default':'low'})
+        catalog = DailyCatalog([new,old])
+        for value in ('low','medium','high'):
+            self.assertEqual(catalog.validate(new['id'],{**catalog.defaults(new['id']),'complexity':value})['complexity'],value)
+        for changed in ({**new,'profile':old['profile']},{**old,'enabled':True,'parameters':new['parameters']}):
+            with self.assertRaisesRegex(BridgeError,'DAILY_PARAMETERS_UNVERIFIED'):
+                DailyCatalog([changed])
+
     def test_selection_validation_is_exact_and_type_sensitive(self):
         catalog = DailyCatalog(self.models)
         for entry in self.models:
@@ -61,9 +73,10 @@ class DailyCatalogTests(unittest.TestCase):
                         {**catalog.defaults(mid), 'temperature': 'low'}):
                 with self.subTest(mid=mid, bad=bad), self.assertRaisesRegex(BridgeError, 'MODEL_PARAMETERS_INVALID'):
                     catalog.validate(mid, bad)
-        for mid in ('Grok-4.6', 'Grok-4.7', 'muse-spark-1-1'):
+        historical = DailyCatalog([dict(entry, enabled=True) for entry in self.models])
+        for mid in ('Grok-4.7', 'muse-spark-1-1', 'Muse-Wonder-1.0'):
             with self.assertRaisesRegex(BridgeError, 'MODEL_PARAMETERS_INVALID'):
-                catalog.validate(mid, {**catalog.defaults(mid), 'reasoning_effort': 'max'})
+                historical.validate(mid, {**historical.defaults(mid), 'reasoning_effort': 'max'})
 
     def test_legacy_parameterless_catalog_and_option_subsets_remain_valid(self):
         old = {'id': 'Grok-4.6', 'url': 'https://poe.com/Grok-4.6', 'profile': 'candidate',
@@ -85,7 +98,7 @@ class DailyCatalogTests(unittest.TestCase):
             for ratio in ('16:9','9:16'):
                 self.assertEqual(catalog.validate(entry['id'],
                     {'task':'Auto','resolution':resolution,'aspect_ratio':ratio})['resolution'], resolution)
-        self.assertEqual(len(self.models), 10)
+        self.assertEqual(len(self.models), 16)
         self.assertFalse(next(m for m in self.models if m['id']==entry['id'])['enabled'])
 
     def test_omni_references_edits_and_native_aliases_are_not_declared_business_options(self):
@@ -111,10 +124,11 @@ class DailyCatalogTests(unittest.TestCase):
                 catalog.validate(model['id'],{**values,'task':value})
 
 
-def omni_entry(reference=False):
+def omni_entry(reference=False, version='1.1'):
     # Test-only enabled entry. No production catalog is edited by these tests.
-    return {'id':'Gemini-Omni-1.1-Flash','url':'https://poe.com/Gemini-Omni-1.1-Flash',
-            'profile':'omni-video-v2' if reference else 'omni-video-v1','enabled':True,'parameters':{
+    mid='Gemini-Omni-'+version+'-Flash'
+    return {'id':mid,'url':'https://poe.com/'+mid,
+            'profile':'omni-12-video-v1' if version=='1.2' else ('omni-video-v2' if reference else 'omni-video-v1'),'enabled':True,'parameters':{
                 'task':{'options':['Auto','Use references'] if reference else ['Auto'],'default':'Auto'},
                 'resolution':{'options':['360p','720p','1080p','4K'],'default':'360p'},
                 'aspect_ratio':{'options':['16:9','9:16'],'default':'16:9'}}}

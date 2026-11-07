@@ -11,6 +11,9 @@ from dataclasses import replace
 from .config import valid_identifier
 from .domain import BridgeError, Scope
 from .daily_store import DailyStore, encoded, require, has_bot_route
+from .daily_model_support import is_image
+from .daily_catalog import model_option_label, parameter_value_supported
+from .daily_video_results import is_video
 
 
 def plain(value):
@@ -251,7 +254,7 @@ class DailyService:
         return self.store.topic(c, topic['id'], topic['scope'])
 
     def issue_card(self, c, topic):
-        if topic['state']=='DRAFT' and json.loads(topic['model'])['id']=='GPT-Image-2.5-Sunburst':
+        if topic['state']=='DRAFT' and is_image({'model':json.loads(topic['model'])}):
             # An empty image draft still needs its own batch-scoped choice;
             # this never changes the topic's frozen model/default parameters.
             self.store.batch(c,topic,topic['anchor_id'])
@@ -288,6 +291,11 @@ class DailyService:
             return {'tag':'button', 'text':plain(label), 'type':'primary' if primary else 'default',
                     'value':{**value, 'action':action, **extra}}
         model, params = json.loads(topic['model']), json.loads(topic['parameters'])
+        # Card visibility follows the current catalog; old execution snapshots
+        # retain their frozen settings, including previously enabled reasoning.
+        display_specs = self.catalog.entries.get(model['id'], model)['parameters']
+        def parameter_visible(name):
+            return not display_specs.get(name, {}).get('hidden')
         batch = c.execute("SELECT * FROM daily_batches WHERE session_id=? AND (state='OPEN' OR (?='START_CANCELLED' AND state='RETAINED'))",
                           (topic['id'],topic['state'])).fetchone()
         files = (c.execute("SELECT * FROM daily_files WHERE batch_id=? AND state!='REMOVED' ORDER BY rowid",
@@ -296,12 +304,53 @@ class DailyService:
         elements = [info('模型：' + model['id']),info('生成此卡片时：'+execution_notice(c))]
         labels={'web_search':'联网搜索','verbosity':'回答详细程度','reasoning_effort':'推理强度',
                 'thinking_level':'思考级别','show_reasoning':'在Poe网页显示思考',
-                'task':'生成方式','resolution':'分辨率','aspect_ratio':'画面比例','quality':'图片质量'}
-        values={False:'关闭',True:'开启','none':'无','low':'低','medium':'中','high':'高','xhigh':'极高','max':'最大',
+                'task':'生成方式','resolution':'分辨率','aspect_ratio':'画面比例','quality':'图片质量','complexity':'复杂度',
+                'duration':'视频时长','generate_audio':'生成音频', 'draft':'草稿模式',
+                'custom':'自定义时长','format':'输出格式','seed':'种子','negative':'负面提示词'}
+        values={False:'关闭',True:'开启','none':'无','minimal':'最低','low':'低','medium':'中','high':'高','xhigh':'极高','max':'最大',
                 'Auto':'自动','auto':'自动','Use references':'使用参考图片','360p':'360p','720p':'720p','1080p':'1080p','4K':'4K','16:9':'16:9','9:16':'9:16',
+                '480p':'480p','21:9':'21:9','4:3':'4:3','1:1':'1:1','3:4':'3:4',
+                'Text-to-Video':'文字生成视频','First Frame':'图片作为首帧','First + Last Frame':'图片作为首尾帧',
+                'Multimodal Reference':'多模态参考',
+                'First and last frame (2 images)':'图片首帧或首尾帧','Extend scene':'延长上传的视频',
+                'off':'关闭','draft':'480p草稿','final':'完成本话题草稿（1080p）','mp4':'MP4','mov':'MOV',
+                **{str(seconds):str(seconds)+'秒' for seconds in range(4,31)},
                 '1024x1024':'正方形（1:1）','1536x1024':'横向（3:2）','1024x1536':'纵向（2:3）'}
+        def display_parameter(name, value, parameter_model=None):
+            if (parameter_model or model)['parameters'].get(name, {}).get('type') == 'text':
+                return value if value else ('留空，随机' if name == 'seed' else '留空')
+            return values.get(value, str(value))
+        seedance_lookup=(model['id']=='Seedance-2.5-EL' and params.get('draft')=='draft'
+                         and topic['state'] in ('DRAFT','ACTIVE'))
+        selection=None
+        lookup_in_configuration=False
+        current_draft_offer=None
+        if seedance_lookup:
+            from .daily_seedance_drafts import FORM_FIELD,lookup_selection,draft_offer
+            selection=lookup_selection(c,topic,card)
+            if topic['state']=='ACTIVE' and not (selection and selection['draft_id']):
+                current_draft_offer=draft_offer(c,topic)
+        def lookup_controls():
+            lookup=button('查找我的草稿','seedance_lookup')
+            lookup.update(name='lookup_seedance_draft',action_type='form_submit')
+            controls=[{'tag':'input','name':FORM_FIELD,'label':plain('Draft ID（可选）'),
+                'label_position':'top','required':False,
+                'default_value':(selection['draft_id'] if selection and selection['draft_id']
+                                 else current_draft_offer['draft_id'] if current_draft_offer else ''),
+                'placeholder':plain('填写本人已生成并回传的草稿ID')},lookup]
+            if selection and selection.get('source',{}).get('can_complete'):
+                confirm=button('完成选中草稿（1080p，回原话题）','seedance_selected_final',
+                    selection_id=selection['selection_id'],source_task_id=selection['source_task_id'])
+                confirm.update(name='complete_selected_seedance_draft',action_type='form_submit')
+                controls.append(confirm)
+            elif current_draft_offer:
+                confirm=button('完成本话题草稿（1080p）','seedance_final',
+                    source_task_id=current_draft_offer['source_task_id'])
+                confirm.update(name='complete_current_seedance_draft',action_type='form_submit')
+                controls.append(confirm)
+            return controls
         image_choice=None
-        if model['id'] == 'GPT-Image-2.5-Sunburst':
+        if is_image({'model':model}):
             elements.append(info('生成图片默认回传可用原图链接，请及时保存。本题可选择回传全部原图文件，确认发送后生效；下一题恢复默认。'
                                  '链接不可用时回传原文件；回执未知时暂停核对。'))
             if batch and topic['state'] in ('DRAFT','ACTIVE'):
@@ -314,12 +363,16 @@ class DailyService:
                     elements.append({'tag':'action','actions':[image_choice]})
         if topic['state'] == 'DRAFT':
             current = self.configuration_current(model)
+            available = bool(self.catalog.entries.get(model['id'], {}).get('enabled'))
             if model.get('configuration_notice'):elements.append(info(model['configuration_notice']))
+            if model.get('description_notice'):elements.append(info(model['description_notice']))
+            selector = {'tag':'select_static', 'placeholder':plain('选择模型'),
+                'options':[{'text':plain(model_option_label(m)), 'value':m['id']}
+                    for m in self.catalog.entries.values() if m['enabled']], 'value':{**value, 'action':'model'}}
+            if available:selector['initial_option'] = model['id']
             elements += [info('配置在“开始话题”后冻结。首条问题和文件会保留在本草稿。'),
-                {'tag':'action', 'actions':[{'tag':'select_static', 'placeholder':plain('选择模型'),
-                    'initial_option':model['id'], 'options':[{'text':plain(m['id']), 'value':m['id']}
-                        for m in self.catalog.entries.values() if m['enabled']], 'value':{**value, 'action':'model'}}]}]
-            if model['id'] == 'Gemini-Omni-1.1-Flash':
+                {'tag':'action', 'actions':[selector]}]
+            if is_video({'model':model}):
                 if files:
                     elements.append(info(f'此草稿有{len(files)}份参考附件，将随本题原样交给Poe。自动模式会根据文字与图片生成视频；'
                         '不支持的输入由Poe提示。可在下方移除这份文件或清空本题文件，问题和已保存参数会保留。'))
@@ -330,25 +383,56 @@ class DailyService:
             fields = []
             for name in model['parameters'] if current else ():
                 spec=model['parameters'][name]
+                if not parameter_visible(name):
+                    continue
+                if spec.get('type') == 'text':
+                    field={'tag':'input', 'name':name, 'label':plain(labels[name]),
+                        'label_position':'top', 'default_value':params[name], 'required':False,
+                        'placeholder':plain('可留空，留空随机；填写整数' if name=='seed' else '可留空，填写希望避免的内容')}
+                    if name=='negative':
+                        field.update(input_type='multiline_text',rows=3,auto_resize=True)
+                    fields.append(field)
+                    continue
                 fields.append({'tag':'select_static', 'name':name, 'placeholder':plain(labels[name]),
-                    'initial_option':json.dumps(params[name]), 'options':[{'text':plain(labels[name]+'：'+values[x]), 'value':json.dumps(x)} for x in spec['options']]})
+                    'initial_option':json.dumps(params[name]), 'options':[{'text':plain(labels[name]+'：'+display_parameter(name,x)), 'value':json.dumps(x)}
+                        for x in spec['options'] if name!='draft' or x!='final']})
             start = button('开始话题', 'start', primary=True)
             if not current:
-                elements.append(info('本模型设置已更新，请刷新本模型设置或重新选择模型后确认。问题和附件会保留。'))
-                elements.append({'tag':'action','actions':[button('刷新本模型设置','refresh_model')]})
+                if available:
+                    elements.append(info('本模型设置已更新，请刷新本模型设置或重新选择模型后确认。问题和附件会保留。'))
+                    elements.append({'tag':'action','actions':[button('刷新本模型设置','refresh_model')]})
+                else:
+                    elements.append(info('本模型已下架，请选择其他模型后确认。问题和附件会保留。'))
             elif fields:
                 start.update(name='start_topic', action_type='form_submit')
+                if model['profile']=='seedance-25-el-video-v2':
+                    save=button('更新配置卡','save_parameters')
+                    save.update(name='save_parameters',action_type='form_submit')
+                    fields.append(save)
+                if seedance_lookup:
+                    fields.extend(lookup_controls())
+                    lookup_in_configuration=True
                 if image_choice:
                     image_choice.update(name='image_delivery_choice',action_type='form_submit')
                     fields.append(image_choice)
                 elements.append({'tag':'form', 'name':'topic_configuration', 'elements':fields + [start]})
             else:
                 elements.append({'tag':'action', 'actions':[start]})
-            if current and 'show_reasoning' in model['parameters']:
+            if current and 'show_reasoning' in model['parameters'] and parameter_visible('show_reasoning'):
                 elements.append(info('“显示思考”仅控制Poe网页展示；飞书仍回传最终答案。'))
+            if current and model['profile']=='seedance-25-el-video-v2':
+                elements.append(info('关闭“自定义时长”时由模型决定时长，秒数选项不生效。草稿模式使用480p；'
+                    '切换草稿模式后，点“更新配置卡”显示或隐藏Draft ID，不会开始话题或生成。'
+                    '草稿回传后，可点“刷新状态”显示“完成本话题草稿”按钮，会再次生成1080p并扣点。'
+                    '本话题快捷按钮只完成本话题草稿；选择本人其他草稿可使用Draft ID查找，不会使用其他成员的草稿。'
+                    '飞书输入框最多1000字符，这是飞书组件限制，桥接不会截断内容；种子留空时随机。'
+                    'MOV用于高色彩精度输出，部分播放器可能无法打开。'))
+            if current and model['profile']=='omni-12-video-v2':
+                elements.append(info('首帧或首尾帧模式使用1份首帧图片或按顺序2份首尾帧图片；'
+                    '延长模式使用本题上传的视频，不会自动选取共享账号的上一段视频。'))
             elements.append({'tag':'action','actions':[button('取消这份新话题草稿','cancel_draft')]})
         else:
-            elements.append(info('本话题配置已冻结：\n' + '\n'.join(labels[k]+'：'+values[v] for k,v in params.items())
+            elements.append(info('本话题配置已冻结：\n' + '\n'.join(labels[k]+'：'+display_parameter(k,v) for k,v in params.items() if parameter_visible(k))
                                  if params else '本话题模型已冻结；没有已验证的可调参数。'))
             if topic['state'] == 'STARTING':
                 start=c.execute("SELECT o.state FROM outbox o JOIN daily_outbox d ON d.id=o.id "
@@ -368,8 +452,30 @@ class DailyService:
             elif topic['state'] == 'CANCELLED':
                 elements.append(info('本草稿已取消，没有发送问题。'))
             else:
-                elements.append({'tag':'action', 'actions':[button('使用新配置开始新话题', 'new')]})
+                elements.append(info('如需新配置，请回到机器人主聊天发送“新建对话”。'))
                 elements.append({'tag':'action','actions':[button('将此配置设为个人默认','default')]})
+                if current_draft_offer:
+                    elements.append(info('本话题待完成的Draft ID：'+current_draft_offer['draft_id']
+                        +'\n请核对下方编号后确认。完成操作会再次生成1080p视频并消耗共享Poe点数，'
+                        '不重传附件，原话题配置保持冻结。修改编号后须先查找，不会改为完成其他草稿。'))
+        if seedance_lookup:
+            if not lookup_in_configuration:
+                elements.append({'tag':'form','name':'seedance_draft_lookup','elements':lookup_controls()})
+            elements.append(info('Draft ID仅查找本人已确认的草稿，查找不会生成视频。完成选中草稿仍使用它的原配置，'
+                '1080p结果回到原草稿话题；当前问题和附件不会随之提交。留空可正常开始新话题。'))
+            if selection:
+                if selection['state']=='NOT_FOUND':
+                    elements.append(info('未找到本人已确认的草稿。'))
+                elif selection['state']=='INPUT' and selection['draft_id']:
+                    elements.append(info('Draft ID尚未核对，请先点击“查找我的草稿”，再确认完成。'))
+                elif selection.get('source'):
+                    source=selection['source']
+                    elements.append(info('选中Draft ID：'+selection['draft_id']+'\n原草稿配置：\n'
+                        +'\n'.join(labels[k]+'：'+display_parameter(k,v,source['model'])
+                                    for k,v in source['parameters'].items())+'\n'+source['reason']))
+                    question=source['question']
+                    elements.append(info('原草稿问题（预览）：\n'+question[:300]
+                        +('…\n（这里只截短预览，原问题未改变。）' if len(question)>300 else '')))
         elements.append({'tag':'action','actions':[button('刷新状态','status')]})
         if batch:
             if batch['question']:
@@ -404,7 +510,7 @@ class DailyService:
         for task in queued:
             elements.append(info('已排队：'+json.loads(task['snapshot'])['question'][:80]))
             elements.append({'tag':'action','actions':[button('取消这条排队问题','cancel_task',task_id=task['id'])]})
-        latest=c.execute("SELECT t.id,t.state,j.error_code FROM tasks t JOIN daily_jobs j ON j.task_id=t.id "
+        latest=c.execute("SELECT t.id,t.state,t.snapshot,j.error_code FROM tasks t JOIN daily_jobs j ON j.task_id=t.id "
                          "WHERE j.session_id=? AND t.state!='QUEUED' ORDER BY t.rowid DESC LIMIT 1",
                          (topic['id'],)).fetchone()
         if latest:
@@ -454,6 +560,11 @@ class DailyService:
             from .daily_image_results import status_text
             image_status=status_text(c,latest['id'])
             if image_status:message=image_status
+            if latest['state']=='SUCCEEDED' and json.loads(latest['snapshot']).get('seedance_draft'):
+                from .daily_seedance_drafts import _job
+                from .daily_seedance_display import draft_id_notice
+                notice=draft_id_notice(c,_job(c,latest['id']),topic)
+                if notice:elements.append(info('上一完成任务：\n'+notice))
             elements.append(info(message))
             if latest['error_code'] and latest['state']!='SUCCEEDED':
                 elements.append(info(latest['error_code']))
@@ -494,13 +605,37 @@ class DailyService:
                 data = self.render(c, current, {**dict(card), 'nonce':next_nonce})
                 toast = ({'type':'error','content':'设置已更新，请先点击“刷新本模型设置”再确认开始；问题和附件已保留。'}
                          if stale_start else {'type':'success', 'content':'已保存。'})
-                if notice == 'DAILY_VIDEO_REFERENCE_REQUIRED':
-                    toast = {'type':'error','content':'尚未开始：“使用参考图片”需要本题附件。参数已保存；'
-                             '请添加参考图片，或改为自动模式后再开始。'}
+                if stale_start and not self.catalog.entries.get(json.loads(current['model'])['id'], {}).get('enabled'):
+                    toast = {'type':'error','content':'本模型已下架，请选择其他模型后确认；问题和附件已保留。'}
+                video_notices = {
+                    'DAILY_VIDEO_REFERENCE_REQUIRED':'所选生成方式需要本题附件。请添加参考文件，或改为自动模式后再开始。',
+                    'DAILY_VIDEO_TEXT_MODE_HAS_FILES':'文字生成视频模式不能带附件。请改为自动/参考模式，或移除本题附件。',
+                    'DAILY_VIDEO_FIRST_FRAME_COUNT':'首帧模式需要恰好1份附件，请调整本题文件。',
+                    'DAILY_VIDEO_FIRST_LAST_COUNT':'首尾帧模式需要按顺序恰好2份附件，请调整本题文件。',
+                    'DAILY_VIDEO_DRAFT_RESOLUTION_REQUIRED':'草稿模式固定使用480p，请将分辨率选择为480p后再开始。',
+                }
+                if notice in video_notices:
+                    toast = {'type':'error','content':'尚未开始；参数已保存。'+video_notices[notice]}
+                draft_notices={
+                    'DAILY_VIDEO_DRAFT_FOUND':('success','已找到本人草稿。请核对原草稿配置，再单独确认完成。'),
+                    'DAILY_VIDEO_DRAFT_NOT_FOUND':('error','未找到本人已确认的草稿。'),
+                    'DAILY_VIDEO_DRAFT_LOOKUP_REQUIRED':('error','已填写Draft ID，请先点击“查找我的草稿”，再单独确认完成；当前问题和附件尚未提交。'),
+                    'DAILY_VIDEO_DRAFT_SELECTED_QUEUED':('success','完成请求已排队，结果回到选中草稿的原话题；当前问题和附件未提交。'),
+                    'DAILY_VIDEO_DRAFT_LOOKUP_CHANGED':('error','Draft ID已改变，新输入已保留；请重新点击“查找我的草稿”再确认。本次未提交。'),
+                    'DAILY_VIDEO_DRAFT_CONFIRM_REFRESH_REQUIRED':('error','此按钮已失效，本次未提交。卡片已更新，请核对草稿编号后重新确认。'),
+                }
+                if notice in draft_notices:
+                    kind,content=draft_notices[notice];toast={'type':kind,'content':content}
                 return {'toast':toast, 'card':{'type':'raw', 'data':data}}
         except BridgeError as error:
             content = ('本话题保留旧配置；请在新话题选择当前设置后再设为个人默认。'
                        if error.code == 'MODEL_CONFIGURATION_UPDATED_REVIEW_REQUIRED'
+                       else '请先在本话题生成并确认收到草稿，再使用“完成本话题草稿”按钮。\n'+error.code
+                       if error.code == 'DAILY_VIDEO_DRAFT_TOPIC_REQUIRED'
+                       else '这份草稿尚未就绪或已提交过完成请求。请刷新原话题状态；不会重复生成。\n'+error.code
+                       if error.code == 'DAILY_VIDEO_DRAFT_ALREADY_USED_OR_UNAVAILABLE'
+                       else '所选Draft ID或草稿状态已变化，请重新查找并核对；本次未提交。\n'+error.code
+                       if error.code in ('DAILY_VIDEO_DRAFT_SELECTION_CHANGED','DAILY_VIDEO_DRAFT_SELECTION_UNAVAILABLE')
                        else '未执行：' + error.code + '。')
             return {'toast':{'type':'error', 'content':content}}
         except sqlite3.OperationalError:
@@ -508,10 +643,66 @@ class DailyService:
         except (KeyError, TypeError, ValueError):
             return {'toast':{'type':'error', 'content':'未执行：CARD_EVENT_INVALID。'}}
 
+    def _seedance_lookup_form(self,c,topic,action):
+        from .daily_seedance_drafts import FORM_FIELD
+        model=json.loads(topic['model'])
+        require(model['id']=='Seedance-2.5-EL' and topic['state'] in ('DRAFT','ACTIVE'),'CARD_ACCESS_DENIED')
+        raw=action.get('form_value',{})
+        require(type(raw) is dict,'CARD_EVENT_INVALID')
+        raw=dict(raw);draft_id=raw.pop(FORM_FIELD,'')
+        require(type(draft_id) is str,'CARD_EVENT_INVALID')
+        if topic['state']=='DRAFT' and self.configuration_current(model):
+            values=self.catalog.parse_form(model['id'],raw)
+            require(values.get('draft')!='final','DAILY_VIDEO_DRAFT_TOPIC_REQUIRED')
+            c.execute('UPDATE daily_sessions SET parameters=?,revision=revision+1 WHERE id=?',
+                      (encoded(values),topic['id']))
+        else:
+            require(not raw,'TOPIC_CONFIGURATION_FROZEN')
+        return draft_id
+
     def _card_action(self, c, topic, value, action, *, start_root_id):
         name = value.get('action')
-        if name in ('start','submit'):self.admit(c,topic)
+        if name in ('start','submit','seedance_final'):self.admit(c,topic)
+        if name in ('seedance_lookup','seedance_selected_final'):
+            from .daily_seedance_drafts import lookup_input,enqueue_selected,preserve_changed_lookup
+            draft_id=self._seedance_lookup_form(c,topic,action)
+            card=c.execute('SELECT * FROM daily_cards WHERE id=? AND scope=? AND session_id=?',
+                           (value.get('card_id'),topic['scope'],topic['id'])).fetchone()
+            require(card is not None,'CARD_ACCESS_DENIED')
+            if name=='seedance_lookup':
+                found=lookup_input(c,topic,card,draft_id)
+                return 'DAILY_VIDEO_DRAFT_FOUND' if found else 'DAILY_VIDEO_DRAFT_NOT_FOUND'
+            if preserve_changed_lookup(c,topic,card,value.get('selection_id'),value.get('source_task_id'),draft_id):
+                return 'DAILY_VIDEO_DRAFT_LOOKUP_CHANGED'
+            enqueue_selected(self,c,topic,card,value.get('selection_id'),value.get('source_task_id'),draft_id)
+            return 'DAILY_VIDEO_DRAFT_SELECTED_QUEUED'
+        if name=='seedance_final':
+            from .daily_seedance_drafts import FORM_FIELD,enqueue_final
+            raw=action.get('form_value')
+            if type(raw) is not dict or FORM_FIELD not in raw:
+                return 'DAILY_VIDEO_DRAFT_CONFIRM_REFRESH_REQUIRED'
+            draft_id=self._seedance_lookup_form(c,topic,action)
+            card=c.execute('SELECT * FROM daily_cards WHERE id=? AND scope=? AND session_id=?',
+                           (value.get('card_id'),topic['scope'],topic['id'])).fetchone()
+            require(card is not None,'CARD_ACCESS_DENIED')
+            queued=enqueue_final(self,c,topic,dict(card),value.get('source_task_id'),draft_id=draft_id)
+            return 'DAILY_VIDEO_DRAFT_SELECTED_QUEUED' if queued else 'DAILY_VIDEO_DRAFT_LOOKUP_CHANGED'
         if name=='status':
+            return
+        if name=='save_parameters':
+            model=json.loads(topic['model'])
+            require(topic['state']=='DRAFT','TOPIC_CONFIGURATION_FROZEN')
+            require(model.get('profile')=='seedance-25-el-video-v2','CARD_ACTION_UNSUPPORTED')
+            require(self.configuration_current(model),'MODEL_CONFIGURATION_UPDATED_REVIEW_REQUIRED')
+            draft_id=self._seedance_lookup_form(c,topic,action)
+            current=self.store.topic(c,topic['id'],topic['scope'])
+            from .daily_seedance_drafts import lookup_input
+            card=c.execute('SELECT * FROM daily_cards WHERE id=? AND scope=? AND session_id=?',
+                           (value.get('card_id'),topic['scope'],topic['id'])).fetchone()
+            require(card is not None,'CARD_ACCESS_DENIED')
+            # Only explicit form submission changes visibility. All other
+            # unsent settings are saved together instead of being discarded.
+            lookup_input(c,current,card,draft_id if json.loads(current['parameters']).get('draft')=='draft' else '',search=False)
             return
         if name=='abandon_start':
             self.store.abandon_start(c,topic)
@@ -529,9 +720,9 @@ class DailyService:
                       ('topic_start',topic['id'],'RETAINED','discard-retained-draft',time.time()))
             return
         if name=='image_delivery':
-            from .daily_model_support import IMAGE_MODEL, require_ready
+            from .daily_model_support import require_ready
             model=json.loads(topic['model'])
-            require(topic['state'] in ('DRAFT','ACTIVE') and model['id']==IMAGE_MODEL,'DAILY_IMAGE_INPUT_CARD_REQUIRED')
+            require(topic['state'] in ('DRAFT','ACTIVE') and is_image({'model':model}),'DAILY_IMAGE_INPUT_CARD_REQUIRED')
             require_ready(c,model)
             batch=c.execute("SELECT * FROM daily_batches WHERE session_id=? AND scope=? AND state='OPEN'",
                             (topic['id'],topic['scope'])).fetchone()
@@ -539,10 +730,7 @@ class DailyService:
             require(value.get('delivery') in ('link','file'),'DAILY_IMAGE_DELIVERY_INVALID')
             if topic['state']=='DRAFT':
                 require(self.configuration_current(model),'MODEL_CONFIGURATION_UPDATED_REVIEW_REQUIRED')
-                raw=action.get('form_value')
-                require(type(raw) is dict and set(raw)==set(model['parameters']),'MODEL_PARAMETERS_INVALID')
-                parameters={k:json.loads(v) for k,v in raw.items()}
-                self.catalog.validate(model['id'],parameters)
+                parameters=self.catalog.parse_form(model['id'],action.get('form_value'))
                 c.execute('UPDATE daily_sessions SET parameters=? WHERE id=?',(encoded(parameters),topic['id']))
             else:
                 require(action.get('form_value') in (None,{}),'TOPIC_CONFIGURATION_FROZEN')
@@ -556,33 +744,60 @@ class DailyService:
                 # A catalog refresh is explicit but must not discard saved,
                 # still-supported choices. Unsaved form values are not evidence.
                 for key, value in json.loads(topic['parameters']).items():
-                    if key in model['parameters'] and any(type(value) is type(option) and value == option
-                            for option in model['parameters'][key]['options']):
+                    if key in model['parameters'] and parameter_value_supported(model['parameters'][key],value):
                         parameters[key] = value
             c.execute('UPDATE daily_sessions SET model=?,parameters=?,revision=revision+1 WHERE id=?',
                       (encoded(model), encoded(parameters), topic['id']))
-            if model['id']=='GPT-Image-2.5-Sunburst':
+            if is_image({'model':model}):
                 self.store.batch(c,topic,topic['anchor_id'])
         elif name == 'start':
             require(topic['state'] == 'DRAFT', 'TOPIC_CONFIGURATION_FROZEN')
             require(topic['root_id'] is not None, 'TOPIC_ROOT_CARD_NOT_DELIVERED')
             model = json.loads(topic['model'])
             require(self.configuration_current(model), 'MODEL_CONFIGURATION_UPDATED_REVIEW_REQUIRED')
-            raw = action.get('form_value', {})
-            require(type(raw) is dict and set(raw) == set(model['parameters']), 'MODEL_PARAMETERS_INVALID')
-            values = {k:json.loads(v) for k,v in raw.items()}
-            self.catalog.validate(model['id'], values)
-            if model['id'] == 'Gemini-Omni-1.1-Flash':
-                files = c.execute("SELECT 1 FROM daily_files f JOIN daily_batches b ON b.id=f.batch_id "
+            raw=action.get('form_value',{})
+            draft_id=''
+            if model['id']=='Seedance-2.5-EL':
+                from .daily_seedance_drafts import FORM_FIELD,lookup_input
+                require(type(raw) is dict,'MODEL_PARAMETERS_INVALID')
+                raw=dict(raw);draft_id=raw.pop(FORM_FIELD,'')
+                require(type(draft_id) is str,'CARD_EVENT_INVALID')
+            values = self.catalog.parse_form(model['id'],raw)
+            require(model.get('profile')!='seedance-25-el-video-v2' or values.get('draft')!='final',
+                    'DAILY_VIDEO_DRAFT_TOPIC_REQUIRED')
+            if model['id']=='Seedance-2.5-EL':
+                card=c.execute('SELECT * FROM daily_cards WHERE id=? AND scope=? AND session_id=?',
+                               (value.get('card_id'),topic['scope'],topic['id'])).fetchone()
+                require(card is not None,'CARD_ACCESS_DENIED')
+                lookup_input(c,topic,card,draft_id,search=False)
+                if draft_id:
+                    c.execute('UPDATE daily_sessions SET parameters=?,revision=revision+1 WHERE id=?',
+                              (encoded(values),topic['id']))
+                    return 'DAILY_VIDEO_DRAFT_LOOKUP_REQUIRED'
+            if model.get('profile')=='seedance-25-el-video-v2' and values.get('draft')=='draft':
+                from .daily_seedance_drafts import available
+                require(available(c),'DAILY_VIDEO_DRAFT_MIGRATION_REQUIRED')
+            if (model.get('profile')=='seedance-25-el-video-v2' and values.get('draft')=='draft'
+                    and values.get('resolution')!='480p'):
+                c.execute('UPDATE daily_sessions SET parameters=?,revision=revision+1 WHERE id=?',
+                          (encoded(values),topic['id']))
+                return 'DAILY_VIDEO_DRAFT_RESOLUTION_REQUIRED'
+            if is_video({'model':model}):
+                files = c.execute("SELECT f.id FROM daily_files f JOIN daily_batches b ON b.id=f.batch_id "
                                   "WHERE b.session_id=? AND b.state='OPEN' AND f.state!='REMOVED'",
-                                  (topic['id'],)).fetchone()
-                if values.get('task') == 'Use references' and not files:
+                                  (topic['id'],)).fetchall()
+                from .daily_video_results import require_video_inputs, require_generation_ready
+                try:
+                    require_video_inputs(model, values, list(files))
+                except BridgeError as error:
+                    if error.code not in ('DAILY_VIDEO_REFERENCE_REQUIRED','DAILY_VIDEO_TEXT_MODE_HAS_FILES',
+                                          'DAILY_VIDEO_FIRST_FRAME_COUNT','DAILY_VIDEO_FIRST_LAST_COUNT'):
+                        raise
                     # Commit only the validated draft form. This is not a start:
                     # routing, attachments, and external actions remain untouched.
                     c.execute('UPDATE daily_sessions SET parameters=?,revision=revision+1 WHERE id=?',
                               (encoded(values),topic['id']))
-                    return 'DAILY_VIDEO_REFERENCE_REQUIRED'
-                from .daily_video_results import require_generation_ready
+                    return error.code
                 require_generation_ready(c, model)
             # Only an accepted start binds the clicked configuration card as the
             # native topic root; saving a blocked draft must never rebind it.
@@ -683,7 +898,7 @@ class DailyService:
         batch = c.execute("SELECT * FROM daily_batches WHERE session_id=? AND state='OPEN'", (topic['id'],)).fetchone()
         files = batch and c.execute("SELECT 1 FROM daily_files WHERE batch_id=? AND state!='REMOVED'", (batch['id'],)).fetchone()
         video_unavailable = False
-        if json.loads(topic['model'])['id'] == 'Gemini-Omni-1.1-Flash':
+        if is_video({'model':json.loads(topic['model'])}):
             from .daily_video_results import require_generation_ready
             try:
                 require_generation_ready(c, json.loads(topic['model']))

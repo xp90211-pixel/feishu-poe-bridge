@@ -118,6 +118,73 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual(c.execute('SELECT COUNT(*) FROM review_audit WHERE object_type=? AND decision=?',
                                        (KEY, 'reload-intent')).fetchone()[0], 1)
 
+    def test_proven_wrong_build_aborts_only_after_live_verification_and_normal_shutdown(self):
+        token=self.arm();self.f.call('maintenance_begin',request_id=token)
+        intent=self.saved()
+        worker={**self.worker,'worker_id':'4'*32,'reloaded_request_id':token}
+        self.connect(worker);self.f.host.close()
+        value=self.cmd('abort-build',request_id=token,expected_build='old-build')
+        self.assertTrue(value['deployment_aborted']);self.assertTrue(value['maintenance_hold'])
+        self.assertEqual(value['failed_deployment_build'],'new-build')
+        self.assertFalse(value['reload_verified'])
+        with self.assertRaises(BridgeError):self.cmd('reload',request_id=token,expected_build='new-build')
+        self.connect(worker);self.f.call('maintenance_observe',request_id=token);self.login()
+        with self.assertRaisesRegex(BridgeError,'ABORT_REQUIRES_SHUTDOWN'):self.cmd('complete',request_id=token)
+        done=self.cmd('complete',request_id=token,quiesce=True)
+        self.assertTrue(done['deployment_aborted']);self.assertTrue(done['normal_exit_requested'])
+        self.assertFalse(done['normal_exit_verified'])
+        self.assertTrue(self.f.call('ping')['headless_stop_requested'])
+        with closing(self.store.connect()) as c:
+            original=json.loads(c.execute("SELECT previous_state FROM review_audit WHERE object_id=? AND decision='reload-intent'",(token,)).fetchone()[0])
+            self.assertEqual(original,intent)
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM review_audit WHERE object_id=? AND decision='reload-intent'",(token,)).fetchone()[0],1)
+
+    def test_wrong_build_abort_rejects_unknown_old_worker_foreign_run_stale_or_busy_evidence(self):
+        token=self.arm();self.f.call('maintenance_begin',request_id=token)
+        worker={**self.worker,'worker_id':'4'*32,'reloaded_request_id':token}
+        self.connect(worker);self.f.host.close()
+        with closing(self.store.connect()) as c:native=json.loads(c.execute("SELECT value FROM runtime_health WHERE key='daily_native'").fetchone()[0])
+        original=self.saved()
+        for mutation in ('missing-update','original-worker','foreign-run','stale','wrong-target','busy'):
+            with self.subTest(mutation=mutation):
+                value=json.loads(json.dumps(native));target='old-build'
+                if mutation=='missing-update':value['maintenance']['reloaded_request_id']=None
+                if mutation=='original-worker':value['maintenance']['worker_id']=self.worker['worker_id']
+                if mutation=='foreign-run':value['gateway_run_id']='f'*32
+                if mutation=='stale':value['heartbeat']=self.now-91
+                if mutation=='wrong-target':target='not-the-observed-build'
+                with self.store.transaction() as c:
+                    c.execute("UPDATE runtime_health SET value=? WHERE key='daily_native'",(json.dumps(value),))
+                    c.execute('UPDATE daily_executor SET clean=? WHERE id=1',(0 if mutation=='busy' else 1,))
+                with self.assertRaises(BridgeError):self.cmd('abort-build',request_id=token,expected_build=target)
+                self.assertEqual(self.saved(),original)
+
+    def test_failed_login_after_proven_abort_can_close_only_after_normal_exit_and_gateway_stop(self):
+        token=self.arm();self.f.call('maintenance_begin',request_id=token)
+        worker={**self.worker,'worker_id':'4'*32,'reloaded_request_id':token}
+        self.connect(worker);self.cmd('abort-build',request_id=token,expected_build='old-build')
+        self.f.call('maintenance_observe',request_id=token);self.f.host.close()
+        # Simulate the read failure without inventing a login success.
+        with self.store.transaction() as c:
+            c.execute("UPDATE runtime_health SET value=? WHERE key='daily_headless'",
+                      (json.dumps({'state':'REVIEW_REQUIRED','code':'HEADLESS_LOGIN_PAGE_READ_FAILED'}),))
+            c.execute("UPDATE runtime_health SET value=? WHERE key='daily_gateway'",(json.dumps({'state':'CLOSED'}),))
+        with patch('bridge.headless_chrome.owned_processes',return_value={100}) as owned, \
+             patch('bridge.headless_chrome.validate_metadata') as metadata:
+            with self.assertRaisesRegex(BridgeError,'PROFILE_BUSY'):self.cmd('complete-aborted-exit',request_id=token)
+            owned.return_value=set();metadata.side_effect=BridgeError('DAILY_HEADLESS_NORMAL_EXIT_REQUIRED')
+            with self.assertRaisesRegex(BridgeError,'NORMAL_EXIT_REQUIRED'):self.cmd('complete-aborted-exit',request_id=token)
+            metadata.side_effect=None
+            with self.assertRaises(BridgeError):self.cmd('complete-aborted-exit',request_id='f'*32)
+            done=self.cmd('complete-aborted-exit',request_id=token)
+        self.assertTrue(done['deployment_aborted']);self.assertTrue(done['normal_exit_verified'])
+        self.assertFalse(done['live_rechecked']);self.assertFalse(done['maintenance_hold'])
+        with closing(self.store.connect()) as c:
+            self.assertEqual(json.loads(c.execute("SELECT value FROM runtime_health WHERE key='daily_headless'").fetchone()[0])['state'],'REVIEW_REQUIRED')
+            from bridge.daily_extension_maintenance import terminal_receipt
+            self.assertEqual(terminal_receipt(c,self.config,token)['state'],'COMPLETE')
+        self.assertEqual(self.saved()['failed_deployment_build'],'new-build')
+
     def test_cleanup_permission_is_idle_instance_bound_and_does_not_record_reload_intent(self):
         token = self.arm()
         for _ in range(2):

@@ -302,7 +302,7 @@ class DailyStore(Store):
                    int(in_thread), msg_type, purpose))
         return mid
 
-    def queue(self, c, topic, batch):
+    def queue(self, c, topic, batch, *, seedance_draft=None):
         require(topic['state'] == 'ACTIVE' and topic['thread_id'] and topic['root_id'], 'TOPIC_NOT_STARTED')
         require(batch['state'] == 'OPEN' and batch['question'].strip(), 'QUESTION_REQUIRED')
         from .daily_question import normalize_question
@@ -313,12 +313,23 @@ class DailyStore(Store):
         require(not has_bot_route(batch['question']), 'POE_BOT_MENTION_UNSUPPORTED')
         files = c.execute("SELECT * FROM daily_files WHERE batch_id=? AND state!='REMOVED' ORDER BY rowid",
                           (batch['id'],)).fetchall()
+        model, parameters = json.loads(topic['model']), json.loads(topic['parameters'])
+        overrides = {}
+        if seedance_draft is not None:
+            from .daily_seedance_drafts import queue_overrides
+            overrides = queue_overrides(c,topic,batch,seedance_draft,list(files))
+            parameters = overrides['parameters']
+        else:
+            require(parameters.get('draft')!='final', 'DAILY_VIDEO_DRAFT_BINDING_INVALID')
+        if model.get('profile')=='seedance-25-el-video-v2' and parameters.get('draft') in ('draft','final'):
+            from .daily_seedance_drafts import available
+            require(available(c), 'DAILY_VIDEO_DRAFT_MIGRATION_REQUIRED')
         from .daily_model_support import require_ready, is_image
-        require_ready(c, json.loads(topic['model']))
-        if json.loads(topic['model']).get('id') == 'Gemini-Omni-1.1-Flash':
-            from .daily_video_results import require_generation_ready, require_video_inputs
-            require_video_inputs(json.loads(topic['model']), json.loads(topic['parameters']), list(files))
-            require_generation_ready(c, json.loads(topic['model']))
+        require_ready(c, model)
+        from .daily_video_results import is_video, require_generation_ready, require_video_inputs
+        if is_video({'model':model}):
+            require_video_inputs(model, parameters, list(files))
+            require_generation_ready(c, model)
         require(len(files) <= 5, 'FILE_COUNT_REJECTED')
         require(all(f['state'] == 'READY' for f in files), 'FILES_NOT_READY')
         require(all(type(f['size']) is int and 0 <= f['size'] <= 30_000_000 for f in files), 'FILE_SIZE_REJECTED')
@@ -328,9 +339,10 @@ class DailyStore(Store):
             freeze_batch(self, c, topic, batch, tid)
         snap = {'mode':'daily', 'app_id':topic['app_id'], 'tenant_key':topic['tenant_key'], 'user_id':topic['user_id'],
                 'reply_chat_id':topic['chat_id'], 'thread_id':topic['thread_id'], 'root_id':topic['root_id'],
-                'session_id':topic['id'], 'model':json.loads(topic['model']), 'parameters':json.loads(topic['parameters']),
+                'session_id':topic['id'], 'model':model, 'parameters':parameters,
                 'question':batch['question'], 'source_message_id':batch['source_message_id'], 'batch_id':batch['id'],
                 'files':[{'id':f['id'], 'name':f['name'], 'size':f['size'], 'mime':f['mime'], 'local_ref':f['local_ref']} for f in files]}
+        snap.update(overrides)
         if is_image(snap):
             from .daily_image_results import batch_delivery
             snap['image_delivery'] = batch_delivery(batch)
@@ -338,12 +350,21 @@ class DailyStore(Store):
                   (tid, topic['scope'], encoded(snap), time.time()))
         c.execute("INSERT INTO daily_jobs(task_id,session_id,batch_id,phase) VALUES(?,?,?,'QUEUED')", (tid, topic['id'], batch['id']))
         c.execute("UPDATE daily_batches SET state='FROZEN',task_id=? WHERE id=? AND state='OPEN'", (tid, batch['id']))
+        if seedance_draft is not None:
+            from .daily_seedance_drafts import reserve_final
+            reserve_final(c,seedance_draft,tid)
         DailyStore.emit_daily(c, 'queued:' + tid, topic, '已排队，完成后会回复到本话题。')
         return tid
 
     @staticmethod
     def next_eligible(c, *, allow_video=True, allow_video_references=True, allow_new_models=True, allow_images=True):
         """Read-only queue eligibility shared by claim and the browser wake worker."""
+        from .daily_model_support import MODELS, IMAGE_MODELS
+        from .daily_video_results import VIDEO_MODELS, REFERENCE_PROFILES
+        model_placeholders = ','.join('?' for _ in MODELS)
+        image_placeholders = ','.join('?' for _ in IMAGE_MODELS)
+        video_placeholders = ','.join('?' for _ in VIDEO_MODELS)
+        reference_placeholders = ','.join('?' for _ in REFERENCE_PROFILES)
         if c.execute("SELECT 1 FROM meta WHERE key='daily_image_browser_schema' AND value='1'").fetchone():
             if c.execute("SELECT 1 FROM daily_image_reads WHERE state NOT IN ('CLOSED','WAIT_RETRY')").fetchone():
                 return None
@@ -356,13 +377,15 @@ class DailyStore(Store):
                 "OR (et.state='QUEUED' AND et.rowid<t.rowid))) "
                 "AND NOT EXISTS(SELECT 1 FROM daily_outbox d JOIN outbox o ON o.id=d.id "
                 "WHERE d.session_id=j.session_id AND (d.msg_type='file' AND d.purpose='answer' OR d.purpose IN ('video_link','image_link','image_file')) AND o.state!='SENT') "
-                "AND (? OR json_extract(t.snapshot,'$.model.id') NOT IN ('Grok-4.7','GPT-6-Astra','Claude-Opus-5.5','GPT-Image-2.5-Sunburst')) "
-                "AND (? OR json_extract(t.snapshot,'$.model.id')!='GPT-Image-2.5-Sunburst') "
-                "AND (? OR json_extract(t.snapshot,'$.model.id')!='Gemini-Omni-1.1-Flash') "
-                "AND (? OR json_extract(t.snapshot,'$.model.id')!='Gemini-Omni-1.1-Flash' "
-                "OR (json_extract(t.snapshot,'$.model.profile')!='omni-video-v2' "
+                f"AND (? OR json_extract(t.snapshot,'$.model.id') NOT IN ({model_placeholders})) "
+                f"AND (? OR json_extract(t.snapshot,'$.model.id') NOT IN ({image_placeholders})) "
+                f"AND (? OR json_extract(t.snapshot,'$.model.id') NOT IN ({video_placeholders})) "
+                f"AND (? OR json_extract(t.snapshot,'$.model.id') NOT IN ({video_placeholders}) "
+                f"OR (json_extract(t.snapshot,'$.model.profile') NOT IN ({reference_placeholders}) "
                 "AND json_array_length(t.snapshot,'$.files')=0)) "
-                'ORDER BY t.rowid', (int(allow_new_models), int(allow_images), int(allow_video), int(allow_video_references)))
+                'ORDER BY t.rowid', (int(allow_new_models), *MODELS, int(allow_images), *IMAGE_MODELS,
+                                    int(allow_video), *VIDEO_MODELS, int(allow_video_references),
+                                    *VIDEO_MODELS, *REFERENCE_PROFILES))
         from .daily_delivery import topic_text_delivered
         checked={}
         for row in rows:

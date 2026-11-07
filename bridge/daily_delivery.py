@@ -31,7 +31,9 @@ def receipt_state(connection, ids):
 
 
 def _expected(row):
-    if row['model'] in ('Gemini-Omni-1.1-Flash','GPT-Image-2.5-Sunburst'):
+    from .daily_model_support import IMAGE_MODELS
+    from .daily_video_results import VIDEO_MODELS
+    if row['model'] in (*VIDEO_MODELS, *IMAGE_MODELS):
         return None
     if not isinstance(row['result'],str) or not row['result'].strip():
         return []

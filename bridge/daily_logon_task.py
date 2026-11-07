@@ -10,19 +10,21 @@ from .daily_store import require
 from .domain import BridgeError
 
 NAME = 'FeishuPoeBridgeDaily'
-DESCRIPTION = 'Feishu Poe Bridge daily logon listener v3'
+DESCRIPTION = 'Feishu Poe Bridge daily logon listener v4'
 LEGACY_DESCRIPTION = 'Feishu Poe Bridge daily logon listener v1'
 RESTART_INTERVAL, RESTART_COUNT = 'PT1M', '3'
+TASK_CALL_TIMEOUT_SECONDS = 60
 RECOVERY_BOUNDARY = '2026-01-01T00:00:00'
 NS = 'http://schemas.microsoft.com/windows/2004/02/mit/task'
 SETTINGS = {'MultipleInstancesPolicy':'IgnoreNew', 'DisallowStartIfOnBatteries':'false',
             'StopIfGoingOnBatteries':'false', 'AllowHardTerminate':'false',
             'StartWhenAvailable':'true', 'RunOnlyIfNetworkAvailable':'false',
             'AllowStartOnDemand':'true', 'Enabled':'true', 'Hidden':'false',
-            'RunOnlyIfIdle':'false', 'WakeToRun':'false', 'ExecutionTimeLimit':'PT0S'}
+            'RunOnlyIfIdle':'false', 'WakeToRun':'false', 'ExecutionTimeLimit':'PT0S',
+            'Priority':'5'}
 
 
-def definition(root, sid, *, revision=3, enabled=True):
+def definition(root, sid, *, revision=4, enabled=True):
     root = Path(root).resolve()
     require(isinstance(sid, str) and re.fullmatch(r'S-1-[0-9-]+', sid), 'DAILY_LOGON_USER_INVALID')
     task = ET.Element('Task', {'xmlns':NS, 'version':'1.2'})
@@ -31,13 +33,13 @@ def definition(root, sid, *, revision=3, enabled=True):
         value.text = text
         return value
     info = node(task, 'RegistrationInfo')
-    require(revision in (1, 2, 3), 'DAILY_LOGON_CONTRACT_INVALID')
+    require(revision in (1, 2, 3, 4), 'DAILY_LOGON_CONTRACT_INVALID')
     node(info, 'Description', f'Feishu Poe Bridge daily logon listener v{revision}')
     triggers = node(task, 'Triggers')
     trigger = node(triggers, 'LogonTrigger')
     node(trigger, 'Enabled', 'true'); node(trigger, 'ExecutionTimeLimit', 'PT0S')
     node(trigger, 'UserId', sid); node(trigger, 'Delay', 'PT5S')
-    if revision == 3:
+    if revision >= 3:
         recovery = node(triggers, 'TimeTrigger')
         repeat = node(recovery, 'Repetition')
         node(repeat, 'Interval', 'PT1M'); node(repeat, 'StopAtDurationEnd', 'false')
@@ -49,6 +51,10 @@ def definition(root, sid, *, revision=3, enabled=True):
     node(principal, 'RunLevel', 'LeastPrivilege')
     settings = node(task, 'Settings')
     for key, value in SETTINGS.items():
+        # Revisions 1-3 omitted Priority, whose Windows default is BelowNormal.
+        # Keep their exact legacy identity; new workers inherit Normal from v4.
+        if key == 'Priority' and revision < 4:
+            value = '7'
         node(settings, key, str(enabled).lower() if key == 'Enabled' else value)
     if revision >= 2:
         restart = node(settings, 'RestartOnFailure')
@@ -61,7 +67,7 @@ def definition(root, sid, *, revision=3, enabled=True):
     return ET.tostring(task, encoding='unicode')
 
 
-def matches(root, sid, xml, contract=None, *, revision=3):
+def matches(root, sid, xml, contract=None, *, revision=4):
     """Check the actual registered principal, triggers, action and lifecycle limits."""
     if not isinstance(xml, str) or len(xml) > 65536:
         return False
@@ -77,14 +83,14 @@ def matches(root, sid, xml, contract=None, *, revision=3):
     if actual.tag != '{'+NS+'}Task': return False
     for path in ('Triggers', 'Principals', 'Actions'):
         item = find(actual, path)
-        if item is None or len(item) != (2 if path == 'Triggers' and revision == 3 else 1): return False
+        if item is None or len(item) != (2 if path == 'Triggers' and revision >= 3 else 1): return False
     fields = ['RegistrationInfo/Description', 'Triggers/LogonTrigger/Enabled',
               'Triggers/LogonTrigger/UserId', 'Triggers/LogonTrigger/Delay', 'Triggers/LogonTrigger/ExecutionTimeLimit',
               'Principals/Principal/UserId', 'Principals/Principal/LogonType',
               'Principals/Principal/RunLevel', 'Actions/Exec/Command',
               'Actions/Exec/Arguments', 'Actions/Exec/WorkingDirectory']
     fields += ['Settings/'+key for key in SETTINGS if key != 'Enabled']
-    if revision == 3:
+    if revision >= 3:
         fields += ['Triggers/TimeTrigger/'+key for key in ('StartBoundary','Enabled','ExecutionTimeLimit',
                    'Repetition/Interval','Repetition/StopAtDurationEnd')]
     contract = contract if type(contract) is dict else {}
@@ -100,6 +106,7 @@ def matches(root, sid, xml, contract=None, *, revision=3):
     if (text(actual, 'Settings/Enabled') or contract.get('Settings/Enabled')) not in ('true', 'false'): return False
     actual_settings = find(actual, 'Settings')
     if actual_settings is None: return False
+    if len(actual_settings.findall('{'+NS+'}Priority')) > 1: return False
     restarts = actual_settings.findall('{'+NS+'}RestartOnFailure')
     if revision == 1:
         if restarts: return False
@@ -110,7 +117,7 @@ def matches(root, sid, xml, contract=None, *, revision=3):
     if find(actual, 'Triggers/LogonTrigger/Repetition') is not None: return False
     if find(actual, 'Triggers/LogonTrigger/StartBoundary') is not None: return False
     if find(actual, 'Triggers/LogonTrigger/EndBoundary') is not None: return False
-    if revision == 3:
+    if revision >= 3:
         repeat = find(actual, 'Triggers/TimeTrigger/Repetition')
         if repeat is None: return False
         children = [item.tag for item in repeat]
@@ -132,7 +139,7 @@ def invoke(root, mode='Inspect', payload=None):
     try:
         result = subprocess.run([str(executable), '-NoProfile', '-NonInteractive', '-File', str(helper), '-Mode', mode],
                                 input=json.dumps(payload or {}), encoding='utf-8', stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, cwd=str(root), timeout=20,
+                                stderr=subprocess.PIPE, cwd=str(root), timeout=TASK_CALL_TIMEOUT_SECONDS,
                                 creationflags=subprocess.CREATE_NO_WINDOW, shell=False)
         value = json.loads(result.stdout)
     except (OSError, subprocess.TimeoutExpired, ValueError):
@@ -143,7 +150,7 @@ def invoke(root, mode='Inspect', payload=None):
     require(type(value.get('present')) is bool and isinstance(value.get('user_sid'), str),
             'DAILY_LOGON_TASK_UNCONFIRMED')
     value['matches'] = value['present'] and matches(root, value['user_sid'], value.get('task_xml'), value.get('contract'))
-    value['legacy_revision'] = next((revision for revision in (2, 1) if value['present']
+    value['legacy_revision'] = next((revision for revision in (3, 2, 1) if value['present']
         and matches(root, value['user_sid'], value.get('task_xml'), value.get('contract'), revision=revision)), None)
     value['legacy_matches'] = value['legacy_revision'] is not None
     value['owned'] = value['matches'] or value['legacy_matches']

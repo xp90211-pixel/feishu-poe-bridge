@@ -157,6 +157,308 @@ async function prepare(f, j) {
   }
   assert.fail('parameter preparation did not settle');
 }
+
+const seedanceWelcome='Real faces are typically blocked by the model. To work around this, generate a starting image with Seedream-5.0-Pro and upload that here. Only freshly generated images pass, and edited images (even edited with Seedream) may be blocked.';
+function seedanceFixture({files=[],version=1,deferConditional=false,batchSettings=false,...options}={}) {
+  const f=fixture(options),model=structuredClone(catalog.find(m=>m.id==='Seedance-2.5-EL'));
+  if(version===1){model.profile='seedance-25-el-video-v1';for(const key of ['draft','custom','format','seed','negative'])delete model.parameters[key];
+    model.parameters.aspect_ratio.options=model.parameters.aspect_ratio.options.filter(x=>x!=='auto');}
+  f.location.href=model.url;f.doc.querySelector('h2').textContent=model.id;
+  f.win.KeyboardEvent=class extends f.win.Event {constructor(type,init){super(type,init);this.key=init.key;this.code=init.code;}};
+  const container=f.panel.querySelector('[class^="ChatMessageCustomUIButton_customUITopLevelContainer__"]');
+  container.innerHTML='<div data-pdl-collapsible-card-root><button data-pdl-collapsible-card-header>Video Settings</button>'
+    +'<button role="tab" class="Tab_tab__fixture Tab_isActive__fixture">Basic</button>'
+    +'<button role="tab" class="Tab_tab__fixture">Advanced</button><section id="seedance-fields"></section></div>';
+  const data={task:'auto',draft:'off',resolution:'720p',aspect_ratio:null,custom:true,duration:'5',
+    generate_audio:true,format:'mov',seed:'12345',negative:'old negative'};
+  let activeTab='Basic',writes=0,pendingRender=false,pendingSettings=null;
+  const conditionalRender=()=>{if(deferConditional)pendingRender=true;else render();};
+  const basic=[['task','Mode',['auto','t2v','i2v_first','i2v_both','reference']],['draft','Draft Mode',['off','draft','final']],
+    ['resolution','Resolution',['480p','720p','1080p']],['aspect_ratio','Aspect Ratio','ratio'],
+    ['custom','Custom Duration','checkbox'],['duration','Duration (seconds)','slider'],['draft_id','Draft ID','input']];
+  const advanced=[['generate_audio','Generate Audio','checkbox'],['format','Output Format',['mp4','mov']],
+    ['seed','Seed','input'],['negative','Negative Prompt (advisory)','textarea']];
+  function render(tab=activeTab) {
+    activeTab=tab;
+    const rendered={...data};
+    const change=(key,value)=>{
+      writes++;
+      // Upstream event handlers can replace settings captured by this render.
+      // Several writes before publication then keep only the last replacement.
+      if(batchSettings) pendingSettings={...rendered,[key]:value};
+      else data[key]=value;
+    };
+    for(const button of container.querySelectorAll('[role="tab"]'))button.classList.toggle('Tab_isActive__fixture',button.textContent===tab);
+    const fields=container.querySelector('#seedance-fields');fields.replaceChildren();
+    for(const [key,label,kind] of tab==='Basic'?basic:advanced) {
+      if(key==='resolution'&&data.draft!=='off'||key==='duration'&&!data.custom||key==='draft_id'&&data.draft!=='final')continue;
+      const field=f.doc.createElement('div');field.className=kind==='checkbox'?'ChatMessageCustomUIButton_toggleSwitch__fixture':'ChatMessageCustomUIButton_component__fixture';
+      field.innerHTML='<label class="Label_label__fixture">'+label+'</label>';
+      let control;
+      if(Array.isArray(kind)) {
+        control=f.doc.createElement('select');control.innerHTML=kind.map(v=>`<option value="${v}"${v===data[key]?' selected':''}>${v}</option>`).join('');
+        control.addEventListener('change',()=>{change(key,control.value);if(key==='draft'&&!batchSettings)conditionalRender();});
+      } else if(kind==='ratio') {
+        control=f.doc.createElement('div');control.setAttribute('data-pdl-toggle-group','');control.setAttribute('role','group');
+        for(const value of ['21:9','16:9','4:3','1:1','3:4','9:16']) {
+          const b=f.doc.createElement('button');b.textContent=value;b.setAttribute('data-value',value);b.setAttribute('data-pdl-toggle-group-item','');
+          b.setAttribute('aria-checked',String(data[key]===value));b.setAttribute('data-state',data[key]===value?'on':'off');control.append(b);
+          b.addEventListener('click',()=>{const next=data[key]===value?null:value;change(key,next);for(const other of control.children){const selected=other.getAttribute('data-value')===next;other.setAttribute('aria-checked',String(selected));other.setAttribute('data-state',selected?'on':'off');}});
+        }
+      } else if(kind==='slider') {
+        control=f.doc.createElement('span');control.focus=()=>{};
+        for(const [k,v] of Object.entries({role:'slider','data-pdl-slider-thumb':'','aria-valuemin':'4','aria-valuemax':'30',
+          'aria-orientation':'horizontal','aria-valuenow':data[key]}))control.setAttribute(k,v);
+        control.addEventListener('keydown',event=>{
+          const previous=Number(batchSettings?rendered[key]:control.getAttribute('aria-valuenow'));
+          const next=event.key==='Home'?'4':event.key==='End'?'30':String(Math.max(4,Math.min(30,previous+(event.key==='ArrowLeft'?-1:1))));
+          change(key,next);control.setAttribute('aria-valuenow',next);
+        });
+      } else {
+        control=f.doc.createElement(kind==='textarea'?'textarea':'input');
+        if(kind!=='textarea')control.type=kind==='checkbox'?'checkbox':'text';
+        if(kind==='checkbox') {
+          control.checked=data[key];control.addEventListener('click',()=>{control.checked=!control.checked;change(key,control.checked);if(key==='custom'&&!batchSettings)conditionalRender();});
+        } else {control.value=data[key]??'';control.addEventListener('change',()=>change(key,control.value));}
+      }
+      control.setAttribute('data-fixture-key',key);field.append(control);fields.append(field);
+    }
+  }
+  for(const tab of container.querySelectorAll('[role="tab"]'))tab.addEventListener('click',()=>render(tab.textContent));
+  render();
+  const j=job({model,target_url:model.url,files,parameters:Object.fromEntries(Object.entries(model.parameters).map(([k,v])=>[k,v.default]))});
+  const welcome=f.message('message-404733374','assistant',seedanceWelcome);
+  return {f,j,data,render,welcome,writes:()=>writes,
+    flushSettings:()=>{if(pendingSettings){Object.assign(data,pendingSettings);pendingSettings=null;render();}},
+    flushConditional:()=>{if(pendingRender){pendingRender=false;render();}}};
+}
+async function prepareSeedance(f,j) {
+  assert.equal((await f.adapter.inspect(j)).ok,true);
+  for(let i=0;i<32;i++) {
+    const result=await f.adapter.prepare(j);assert.equal(result.ok,true,result.code);
+    if(result.prepared)return;
+  }
+  assert.fail('Seedance tabs did not settle');
+}
+
+test('Seedance v2 applies text settings, MOV, adaptive ratio and automatic duration',async()=>{
+  for(const draft of ['off','draft']) {
+    const {f,j,data,render}=seedanceFixture({version:2});data.aspect_ratio='9:16';render();
+    Object.assign(j.parameters,{draft,format:'mov',seed:'900719925474099312345',negative:'不要文字\n不要模糊',aspect_ratio:'auto',custom:false});
+    await prepareSeedance(f,j);
+    assert.equal(data.aspect_ratio,null);assert.equal(data.custom,false);assert.equal(data.format,'mov');
+    assert.equal(data.seed,j.parameters.seed);assert.equal(data.negative,j.parameters.negative);assert.equal(data.draft,draft);
+    assert.equal((await f.adapter.fill(j)).ok,true);assert.equal((await f.adapter.ready(j)).ready,true);
+  }
+});
+
+test('Seedance retains every setting when upstream batches replacements from one render',async()=>{
+  const {f,j,data,flushSettings}=seedanceFixture({version:2,batchSettings:true});
+  Object.assign(j.parameters,{task:'Text-to-Video',aspect_ratio:'16:9',duration:'8',seed:'67890',negative:'new guidance'});
+  assert.equal((await f.adapter.inspect(j)).ok,true);
+  let prepared=false;
+  for(let i=0;i<32;i++) {
+    const result=await f.adapter.prepare(j);assert.equal(result.ok,true,result.code);
+    flushSettings();
+    if(result.prepared){prepared=true;break;}
+  }
+  assert.equal(prepared,true);
+  assert.deepEqual(data,{...j.parameters,task:'t2v'});
+  assert.equal(f.input.value,'');assert.equal(f.clicks(),0);
+});
+
+test('Seedance slider waits for publication between keys in both directions and at bounds',async()=>{
+  for(const [previous,wanted] of [['4','8'],['30','4'],['4','30'],['30','17']]) {
+    const {f,j,data,render,flushSettings}=seedanceFixture({version:2,batchSettings:true});
+    Object.assign(data,j.parameters,{task:'auto',duration:previous});render();j.parameters.duration=wanted;
+    assert.equal((await f.adapter.inspect(j)).ok,true);
+    let result;
+    for(let i=0;i<32;i++) {
+      result=await f.adapter.prepare(j);assert.equal(result.ok,true,result.code);flushSettings();
+      if(result.prepared)break;
+    }
+    assert.equal(result.prepared,true);assert.equal(data.duration,wanted);assert.equal(f.clicks(),0);
+  }
+});
+
+test('Seedance v2 rejects invalid text contracts and an unbound final before touching the page',async()=>{
+  for(const kind of ['seed','negative','final']) {
+    const {f,j,writes}=seedanceFixture({version:2});
+    if(kind==='seed')j.parameters.seed='1.5';
+    if(kind==='negative')j.parameters.negative=42;
+    if(kind==='final')Object.assign(j.parameters,{draft:'final',resolution:'1080p'});
+    assert.equal((await f.adapter.inspect(j)).ok,false);assert.equal(writes(),0);assert.equal(f.clicks(),0);
+  }
+});
+
+test('Seedance v2 final requires exact previous draft and fills its explicit ID',async()=>{
+  const {f,j,data}=seedanceFixture({version:2});
+  Object.assign(j.parameters,{draft:'final',resolution:'1080p',custom:false});
+  j.target_url=CHAT;j.last_question_id='message-500';j.last_answer_id='message-501';
+  j.seedance_draft={source_task_id:'e'.repeat(32),question_id:j.last_question_id,answer_id:j.last_answer_id,draft_id:'draft-test_123'};
+  f.location.href=CHAT;f.doc.querySelector('#new-chat').remove();
+  f.message(j.last_question_id,'user','original draft');f.message(j.last_answer_id,'assistant','draft result');
+  await prepareSeedance(f,j);assert.equal(data.draft,'final');assert.equal(data.draft_id,'draft-test_123');
+  assert.equal(data.custom,false);
+});
+
+test('Seedance final binds an older explicit draft separately from the current conversation position',async()=>{
+  const {f,j,data}=seedanceFixture({version:2});
+  Object.assign(j.parameters,{draft:'final',resolution:'1080p'});
+  j.target_url=CHAT;j.last_question_id='message-600';j.last_answer_id='message-601';
+  j.seedance_draft={source_task_id:'e'.repeat(32),question_id:'message-500',answer_id:'message-501',draft_id:'older_draft_123'};
+  j.seedance_context={task_id:'f'.repeat(32),question_id:'message-600',answer_id:'message-601'};
+  f.location.href=CHAT;f.doc.querySelector('#new-chat').remove();
+  f.message('message-500','user','original draft');f.message('message-501','assistant','Draft ID: older_draft_123');
+  f.message('message-600','user','later draft');f.message('message-601','assistant','Draft ID: newer_draft_456');
+  await prepareSeedance(f,j);
+  assert.equal(data.draft,'final');assert.equal(data.draft_id,'older_draft_123');assert.equal(f.clicks(),0);
+});
+
+test('Seedance final rejects an unbound older draft or malformed conversation context before writing',async()=>{
+  for(const kind of ['missing','wrong-answer','own-task','extra','bad-source']) {
+    const {f,j,writes}=seedanceFixture({version:2});
+    Object.assign(j.parameters,{draft:'final',resolution:'1080p'});
+    j.target_url=CHAT;j.last_question_id='message-600';j.last_answer_id='message-601';
+    j.seedance_draft={source_task_id:'e'.repeat(32),question_id:'message-500',answer_id:'message-501',draft_id:'older_draft_123'};
+    j.seedance_context={task_id:'f'.repeat(32),question_id:'message-600',answer_id:'message-601'};
+    if(kind==='missing')delete j.seedance_context;
+    if(kind==='wrong-answer')j.seedance_context.answer_id='message-999';
+    if(kind==='own-task')j.seedance_context.task_id=j.task_id;
+    if(kind==='extra')j.seedance_context.foreign='other';
+    if(kind==='bad-source')j.seedance_draft.question_id='invalid';
+    assert.equal((await f.adapter.inspect(j)).code,'DAILY_VIDEO_DRAFT_SOURCE_UNVERIFIED',kind);
+    assert.equal(writes(),0);assert.equal(f.clicks(),0);
+  }
+});
+
+test('Seedance final waits between conditional control changes before reading the next field',async()=>{
+  for(const custom of [true,false]) {
+    const {f,j,data,render,flushConditional}=seedanceFixture({version:2,deferConditional:true});
+    data.draft='draft';render();
+    Object.assign(j.parameters,{draft:'final',resolution:'1080p',custom});
+    j.target_url=CHAT;j.last_question_id='message-500';j.last_answer_id='message-501';
+    j.seedance_draft={source_task_id:'e'.repeat(32),question_id:j.last_question_id,answer_id:j.last_answer_id,
+      draft_id:'cgt-20261106180530-og7e2'};
+    f.location.href=CHAT;f.doc.querySelector('#new-chat').remove();
+    f.message(j.last_question_id,'user','original draft');f.message(j.last_answer_id,'assistant','draft result');
+    assert.equal((await f.adapter.inspect(j)).ok,true);
+    let prepared=false;
+    for(let i=0;i<32;i++) {
+      const result=await f.adapter.prepare(j);
+      assert.equal(result.ok,true,result.code);
+      flushConditional();
+      if(result.prepared){prepared=true;break;}
+    }
+    assert.equal(prepared,true);assert.equal(data.draft,'final');
+    assert.equal(data.draft_id,j.seedance_draft.draft_id);assert.equal(data.custom,custom);
+    assert.equal(f.clicks(),0);
+  }
+});
+
+test('Seedance waits for its newly revealed Draft ID animation without writing hidden controls',async()=>{
+  for(const blocked of [false,true]) {
+    const {f,j,data,render,writes}=seedanceFixture({version:2});
+    data.draft='draft';render();
+    Object.assign(j.parameters,{draft:'final',resolution:'1080p'});
+    j.target_url=CHAT;j.last_question_id='message-500';j.last_answer_id='message-501';
+    j.seedance_draft={source_task_id:'e'.repeat(32),question_id:j.last_question_id,answer_id:j.last_answer_id,draft_id:'old_draft_123'};
+    f.location.href=CHAT;f.doc.querySelector('#new-chat').remove();
+    f.message(j.last_question_id,'user','original draft');f.message(j.last_answer_id,'assistant','draft result');
+    assert.equal((await f.adapter.inspect(j)).ok,true);
+    for(let i=0;i<8&&data.draft!=='final';i++)assert.equal((await f.adapter.prepare(j)).ok,true);
+    assert.equal(data.draft,'final');
+    const input=f.panel.querySelector('[data-fixture-key="draft_id"]'),field=input.parentElement;
+    field.style.opacity='0';if(blocked)input.disabled=true;
+    const before=writes();
+    for(let i=0;i<3;i++) {
+      const result=await f.adapter.prepare(j);
+      if(blocked){assert.equal(result.code,'DAILY_PAGE_PARAMETERS_UNAVAILABLE');break;}
+      assert.equal(result.ok,true,result.code);assert.equal(result.prepared,false);
+    }
+    assert.equal(writes(),before);assert.equal(input.value,'');assert.equal(f.clicks(),0);
+    if(blocked)continue;
+    field.style.opacity='1';
+    let done;
+    for(let i=0;i<32;i++){done=await f.adapter.prepare(j);assert.equal(done.ok,true,done.code);if(done.prepared)break;}
+    assert.equal(done.prepared,true);assert.equal(data.draft_id,'old_draft_123');assert.equal(f.clicks(),0);
+  }
+});
+
+test('Seedance applies both tabs and clears prior draft/format/seed settings before submission',async()=>{
+  for(const drawer of [false,true])for(const duration of ['4','30']) {
+    const {f,j,data}=seedanceFixture({drawer});j.parameters.duration=duration;j.parameters.generate_audio=duration==='30';j.parameters.aspect_ratio='21:9';
+    await prepareSeedance(f,j);
+    assert.deepEqual(data,{task:'auto',draft:'off',resolution:'480p',aspect_ratio:'21:9',custom:true,duration,
+      generate_audio:duration==='30',format:'mp4',seed:'',negative:''});
+    assert.equal((await f.adapter.fill(j)).ok,true);assert.equal((await f.adapter.ready(j)).ready,true);
+    assert.equal((await f.adapter.submit(j)).clicked,true);assert.equal(f.clicks(),1);
+    f.location.href=CHAT;f.doc.querySelector('#new-chat').remove();
+    f.message('message-501','user',j.question);
+    const result=await f.adapter.observe(j);
+    assert.equal(result.ok,true,result.code);assert.equal(result.question_id,'message-501');
+  }
+});
+
+test('Seedance only ignores its exact initial welcome and still rejects unexpected history',async()=>{
+  for(const mode of ['changed','duplicate','other-author','user','ordinary-model']) {
+    const {f,j,welcome}=seedanceFixture();
+    if(mode==='changed')welcome.querySelector('[class^="Message_selectableText__"]').textContent+=' additional text';
+    if(mode==='duplicate')f.message('message-99','assistant',seedanceWelcome);
+    if(mode==='other-author')welcome.querySelector('[class^="BotHeader_name__"]').textContent='Other';
+    if(mode==='user')f.message('message-99','user','old question');
+    if(mode==='ordinary-model') {j.model=structuredClone(catalog.find(m=>m.id==='GPT-5.4-Nano'));j.parameters={web_search:false,verbosity:'low',reasoning_effort:'low'};j.target_url=j.model.url;f.location.href=j.model.url;f.doc.querySelector('h2').textContent=j.model.id;}
+    const result=await f.adapter.inspect(j);assert.equal(result.ok,false,mode);assert.equal(f.clicks(),0);
+  }
+});
+
+test('Seedance keeps the same question when its welcome becomes Chinese after submission',async()=>{
+  const {f,j,welcome}=seedanceFixture({locale:'zh-CN'});
+  await prepareSeedance(f,j);await f.adapter.fill(j);await f.adapter.ready(j);await f.adapter.submit(j);
+  f.location.href=CHAT;f.doc.querySelector('#new-chat').remove();
+  welcome.querySelector('[class^="Message_selectableText__"]').textContent=
+    '真实人脸通常会被模型屏蔽。若要绕过此限制，请使用Seedream-5.0-Pro生成一张初始图片并上传至此。只有全新生成的图片才能通过，经过编辑的图片（即使用Seedream编辑）也可能被屏蔽。';
+  const question=f.message('message-501','user',j.question);
+  const answer=f.message('message-502','assistant','Generating ... (114s elapsed)',{complete:false});
+  answer.querySelector('[class^="BotHeader_name__"]').textContent='Seedance-2.5-EL';
+  const result=await f.adapter.observe(j);
+  assert.equal(result.ok,true,result.code);assert.equal(result.submitted,true);
+  assert.equal(result.question_id,question.id);assert.equal(result.pending_answer_id,answer.id);
+  assert.equal(f.clicks(),1);assert.equal((await f.adapter.submit(j)).clicked,undefined);
+  welcome.querySelector('[class^="Message_selectableText__"]').textContent+=' extra';
+  assert.equal((await f.adapter.observe(j)).code,'DAILY_PAGE_ANSWER_ASSOCIATION_INVALID');
+});
+
+test('Seedance rejects reverted basic or advanced values and changed slider bounds before filling',async()=>{
+  for(const field of ['resolution','duration','generate_audio','format','seed','negative','bounds']) {
+    const {f,j,data,render}=seedanceFixture();assert.equal((await f.adapter.inspect(j)).ok,true);
+    for(let i=0;i<32;i++) {
+      const result=await f.adapter.prepare(j);assert.equal(result.ok,true,result.code);
+      const key=field==='bounds'?'duration':field;
+      if(data[key]===(j.parameters[key]??(key==='format'?'mp4':'')))break;
+    }
+    if(field==='bounds')f.panel.querySelector('[role="slider"]').setAttribute('aria-valuemax','60');
+    else {data[field]=field==='generate_audio'?true:field==='resolution'?'1080p':field==='duration'?'9':'changed';render();}
+    const result=await f.adapter.prepare(j);assert.equal(result.ok,false,field);
+    assert.equal((await f.adapter.fill(j)).ok,false);assert.equal(f.clicks(),0);
+  }
+});
+
+test('Seedance file confirmation rereads both tabs without repairing changed configuration',async()=>{
+  for(const changed of [false,true]) {
+    const files=Array.from({length:5},(_,i)=>new File(['x'],'ref'+i+'.bin',{type:'application/custom'}));
+    const state=seedanceFixture({drawer:true,files}),{f,j,data,render}=state;
+    j.parameters.task='Multimodal Reference';await prepareSeedance(f,j);
+    assert.equal(data.task,'reference');assert.equal((await f.adapter.setFiles(j,files)).ok,true);
+    assert.equal((await f.adapter.fill(j)).ok,true);assert.equal((await f.adapter.ready(j)).ready,true);
+    if(changed){data.format='mov';render();}
+    const before=state.writes();let result;
+    for(let i=0;i<10;i++){result=await f.adapter.verifyParameters(j);if(!result.ok||result.verified)break;}
+    assert.equal(state.writes(),before);
+    assert.equal(result.verified===true,!changed,result.code);
+    assert.equal((await f.adapter.submit(j)).clicked===true,!changed);
+  }
+});
 async function fillReady(f, j, files = []) {
   await prepare(f, j);
   if (files.length) assert.equal((await f.adapter.setFiles(j, files)).ok, true);
@@ -219,6 +521,15 @@ const observedControls = {
     ['Generation', 'Reasoning effort', ['low','medium','high','xhigh','max']]],
   'Claude-Opus-5.5': [['Generation', 'Web Search', null],
     ['Generation', 'Effort', ['low','medium','high','xhigh','max']], ['Generation', 'Show reasoning', null]],
+  // Independently observed in the dedicated logged-in Chrome, 2026-10-14.
+  'Gemini-4-Argon': [['Web Search', 'Enable Web Search', null],
+    ['Thinking Level', 'Thinking Level', ['low','medium','high']]],
+  'Muse-Wonder-1.0': [['Reasoning', 'Reasoning effort', ['minimal','low','medium','high','xhigh']]],
+  'Claude-Sonnet-5.5': [['Generation', 'Web Search', null],
+    ['Generation', 'Effort', ['low','medium','high','xhigh','max']], ['Generation', 'Show reasoning', null]],
+  'GPT-Image-2.6-Sunburst': [['Generation','Aspect Ratio',['auto','1024x1024','1536x1024','1024x1536']],
+    ['Generation','Quality',['auto','low','medium','high','xhigh','max']],
+    ['Generation','Complexity',['low','medium','high']]],
   'GPT-Image-2.5-Sunburst': [['Generation','Aspect Ratio',['auto','1024x1024','1536x1024','1024x1536']],
     ['Generation','Quality',['auto','low','medium','high','xhigh','max']]],
 };
@@ -242,7 +553,7 @@ function parameterFixture(mid, options = {}) {
   return {f,j};
 }
 
-for (const mid of Object.keys(observedControls).filter(mid=>mid!=='GPT-Image-2.5-Sunburst')) {
+for (const mid of Object.keys(observedControls).filter(mid=>!mid.startsWith('GPT-Image-'))) {
   test(`${mid} applies its observed controls and reads back on a separate call`, async () => {
     for (const drawer of [false,true]) {
       const {f,j} = parameterFixture(mid, {drawer});
@@ -252,8 +563,9 @@ for (const mid of Object.keys(observedControls).filter(mid=>mid!=='GPT-Image-2.5
       assert.equal(f.input.value,''); assert.equal((await f.adapter.fill(j)).ok,false);
       const readback = await f.adapter.prepare(j);
       assert.equal(readback.prepared,true,readback.code); assert.deepEqual(readback.parameters,j.parameters);
-      assert.deepEqual([...f.panel.querySelectorAll('input')].map(node=>node.checked),mid.startsWith('Claude-') ? [false,false] : [false]);
-      assert.equal(f.panel.querySelector('select').value,'low'); assert.equal(f.clicks(),0);
+      assert.deepEqual([...f.panel.querySelectorAll('input')].map(node=>node.checked),
+        mid==='Muse-Wonder-1.0' ? [] : mid.startsWith('Claude-') ? [false,false] : [false]);
+      assert.equal(f.panel.querySelector('select').value,mid==='Muse-Wonder-1.0' ? 'minimal' : 'low'); assert.equal(f.clicks(),0);
       assert.equal((await f.adapter.fill(j)).ok,true); assert.equal((await f.adapter.ready(j)).ready,true);
       assert.equal((await f.adapter.submit(j)).clicked,true); assert.equal(f.clicks(),1);
       f.location.href=CHAT; f.message('message-701','user',j.question);
@@ -278,8 +590,9 @@ function sunburstImages(answer,count=1) {
   return body;
 }
 
-test('Sunburst prepares only its two observed parameters and persists all image sources, not avatars or text',async()=>{
-  const {f,j}=parameterFixture('GPT-Image-2.5-Sunburst');
+for(const imageModel of ['GPT-Image-2.5-Sunburst','GPT-Image-2.6-Sunburst']) {
+test(`${imageModel} applies its exact controls and persists image sources, excluding avatars and text`,async()=>{
+  const {f,j}=parameterFixture(imageModel);
   await fillReady(f,j);await f.adapter.submit(j);f.location.href=CHAT;
   f.message('message-901','user',j.question);
   const answer=f.message('message-902','assistant','');sunburstImages(answer,2);
@@ -292,7 +605,7 @@ test('Sunburst prepares only its two observed parameters and persists all image 
 
 test('Sunburst image loading waits, while foreign sources, thumbnails and duplicate images stop without resend',async()=>{
   for(const kind of ['loading','foreign','duplicate','thumbnail','missing-download','extra-image']){
-    const {f,j}=parameterFixture('GPT-Image-2.5-Sunburst');
+    const {f,j}=parameterFixture(imageModel);
     await fillReady(f,j);await f.adapter.submit(j);f.location.href=CHAT;f.message('message-901','user',j.question);
     const answer=f.message('message-902','assistant',''),body=sunburstImages(answer);
     const img=body.querySelector('img');
@@ -309,7 +622,7 @@ test('Sunburst image loading waits, while foreign sources, thumbnails and duplic
 });
 
 test('separate image reader verifies exact original question, model and every image without submission actions',async()=>{
-  const {f,j}=parameterFixture('GPT-Image-2.5-Sunburst');
+  const {f,j}=parameterFixture(imageModel);
   f.location.href=CHAT;f.message('message-901','user',j.question);
   const answer=f.message('message-902','assistant','');sunburstImages(answer,2);
   const binding={url:CHAT,question_id:'message-901',answer_id:'message-902'};
@@ -321,7 +634,7 @@ test('separate image reader verifies exact original question, model and every im
 });
 
 test('original image result reader accepts later conversation rows but binds every read to the original pair and source',async()=>{
-  const {f,j}=parameterFixture('GPT-Image-2.5-Sunburst');
+  const {f,j}=parameterFixture(imageModel);
   f.location.href=CHAT;f.message('message-901','user',j.question);
   const answer=f.message('message-902','assistant','');sunburstImages(answer);
   f.message('message-903','user','later question');f.message('message-904','assistant','later answer');
@@ -346,13 +659,13 @@ test('original image result reader accepts later conversation rows but binds eve
 });
 
 test('image input stays generic and upload must preserve frozen aspect ratio and quality',async()=>{
-  for(const changed of [false,true]){
-    const {f,j}=parameterFixture('GPT-Image-2.5-Sunburst');
+  for(const changed of [null,'quality',...(imageModel.includes('2.6')?['complexity']:[])]){
+    const {f,j}=parameterFixture(imageModel);
     const files=[new File(['opaque attachment bytes'],'source.unlisted',{type:'application/x-unlisted'})];
     j.files=job({files}).files;
     await fillReady(f,j,files);
     assert.equal((await f.adapter.submit(j)).code,'DAILY_PAGE_REFERENCE_PARAMETERS_UNVERIFIED');
-    if(changed)f.panel.querySelectorAll('select')[1].value='high';
+    if(changed)f.panel.querySelectorAll('select')[changed==='complexity'?2:1].value='high';
     const verified=await f.adapter.verifyParameters(j);
     if(changed){assert.equal(verified.code,'DAILY_PAGE_PARAMETERS_MISMATCH');assert.equal(f.clicks(),0);}
     else{
@@ -362,6 +675,8 @@ test('image input stays generic and upload must preserve frozen aspect ratio and
     }
   }
 });
+
+}
 
 test('all advertised options, including Claude max and display toggle, match observed native controls', async () => {
   for (const mid of Object.keys(observedControls)) {
@@ -421,8 +736,8 @@ test('a toggle rerender replaces sibling controls and the new nodes receive the 
 });
 
 function omniFixture(options = {}) {
-  const f=fixture(options), id='Gemini-Omni-1.1-Flash';
-  const model={id,url:'https://poe.com/'+id,profile:'omni-video-v1',parameters:{
+  const f=fixture(options), id=options.omni12?'Gemini-Omni-1.2-Flash':'Gemini-Omni-1.1-Flash';
+  const model={id,url:'https://poe.com/'+id,profile:options.omni12?'omni-12-video-v1':'omni-video-v1',parameters:{
     task:{options:['Auto'],default:'Auto'},
     resolution:{options:['360p','720p','1080p','4K'],default:'360p'},
     aspect_ratio:{options:['16:9','9:16'],default:'16:9'}}};
@@ -451,9 +766,9 @@ function omniFixture(options = {}) {
   return {f,j,wireRatio};
 }
 
-test('Omni maps all offered resolutions and ratios and reads back before a latched submission',async()=>{
-  for(const drawer of [false,true]) for(const resolution of ['360p','720p','1080p','4K']) for(const aspect_ratio of ['16:9','9:16']) {
-    const {f,j}=omniFixture({drawer});j.parameters={task:'Auto',resolution,aspect_ratio};
+test('Omni 1.1 and 1.2 map all offered resolutions and ratios and read back before a latched submission',async()=>{
+  for(const omni12 of [false,true]) for(const drawer of [false,true]) for(const resolution of ['360p','720p','1080p','4K']) for(const aspect_ratio of ['16:9','9:16']) {
+    const {f,j}=omniFixture({drawer,omni12});j.parameters={task:'Auto',resolution,aspect_ratio};
     if(!drawer) initialPopover(f);
     assert.equal((await f.adapter.inspect(j)).ok,true);
     assert.equal((await f.adapter.prepare(j)).pending_reason,'parameter_readback');
@@ -486,13 +801,13 @@ test('Omni rejects candidate bypass, changed model and unsupported task before t
   }
 });
 
-test('Omni references use one generic upload and read frozen controls after upload before submit',async()=>{
-  for(const task of ['Auto','Use references']) for(const drawer of [false,true]) {
-    const {f,j}=omniFixture({drawer,clearFileList:true});if(!drawer)initialPopover(f);
+test('Omni 1.1 and 1.2 references use one upload and read frozen controls after upload before submit',async()=>{
+  for(const omni12 of [false,true]) for(const task of ['Auto','Use references']) for(const drawer of [false,true]) {
+    const {f,j}=omniFixture({drawer,omni12,clearFileList:true});if(!drawer)initialPopover(f);
     const files=[new File(['opaque webp bytes'],'reference.webp',{type:'image/webp'})];
     j.files=job({files}).files;
     if(task==='Use references') {
-      j.model.profile='omni-video-v2';j.model.parameters.task.options.push(task);j.parameters.task=task;
+      j.model.profile=omni12?'omni-12-video-v1':'omni-video-v2';j.model.parameters.task.options.push(task);j.parameters.task=task;
     }
     await fillReady(f,j,files);
     assert.equal((await f.adapter.submit(j)).code,'DAILY_PAGE_REFERENCE_PARAMETERS_UNVERIFIED');
@@ -501,6 +816,28 @@ test('Omni references use one generic upload and read frozen controls after uplo
     assert.equal(f.panel.querySelector('select').value,task==='Auto'?'auto':'reference_to_video');
     assert.equal((await f.adapter.submit(j)).clicked,true);assert.equal(f.clicks(),1);assert.equal(f.selections(),1);
     await clean(f,j);
+  }
+});
+
+test('Omni 1.2 v2 applies both formerly omitted modes and rereads after upload',async()=>{
+  for(const [task,native] of [['First and last frame (2 images)','image_to_video'],['Extend scene','extend']]) {
+    for(const count of task.startsWith('First')?[1,2]:[1]) {
+      const {f,j}=omniFixture({omni12:true,clearFileList:true});
+      j.model=structuredClone(catalog.find(x=>x.id==='Gemini-Omni-1.2-Flash'));
+      j.parameters.task=task;const files=Array.from({length:count},(_,i)=>new File(['opaque'],'ref'+i+'.bin'));
+      j.files=job({files}).files;await fillReady(f,j,files);
+      const verified=await f.adapter.verifyParameters(j);assert.equal(verified.verified,true,verified.code);
+      assert.equal(f.panel.querySelector('select').value,native);
+      assert.equal((await f.adapter.submit(j)).clicked,true);assert.equal(f.clicks(),1);
+    }
+  }
+});
+
+test('Omni 1.2 v2 rejects missing references and excess frame inputs before opening controls',async()=>{
+  for(const [task,count] of [['Extend scene',0],['First and last frame (2 images)',0],['First and last frame (2 images)',3]]) {
+    const {f,j}=omniFixture({omni12:true});j.model=structuredClone(catalog.find(x=>x.id==='Gemini-Omni-1.2-Flash'));
+    j.parameters.task=task;j.files=job({files:Array.from({length:count},(_,i)=>new File(['a'],'ref'+i))}).files;
+    assert.equal((await f.adapter.inspect(j)).ok,false);assert.equal(f.openClicks(),0);assert.equal(f.clicks(),0);
   }
 });
 
@@ -703,9 +1040,9 @@ test('a completed reader video with unsupported HEAD falls back to its original 
   assert.deepEqual(methods,['HEAD','GET']);assert.equal(f.clicks(),1);
 });
 
-test('generic reader waits for main hydration and the exact answer across every text model',async()=>{
-  const models=catalog.filter(m=>m.enabled&&!m.profile.startsWith('omni'));
-  assert.equal(models.length,8);
+test('generic reader waits for main hydration and the exact answer across active and historical text models',async()=>{
+  const models=catalog.filter(m=>!m.profile.startsWith('omni')&&!m.profile.startsWith('sunburst')&&!m.profile.startsWith('seedance'));
+  assert.equal(models.length,11);
   for(const model of models){
     const f=fixture(),j=job({model,target_url:model.url,
       parameters:Object.fromEntries(Object.entries(model.parameters).map(([key,value])=>[key,value.default]))});

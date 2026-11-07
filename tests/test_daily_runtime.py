@@ -110,7 +110,7 @@ class DailyRuntimeTests(unittest.TestCase):
             self.assertEqual(value['prebind_capability'], 'daily-prebind-cleanup-v1')
             self.assertEqual(value['close_capability'], 'daily-result-close-v1')
             self.assertFalse(runtime.image_results.enabled)
-            self.assertEqual(value['models_capability'], 'daily-models-20260923-v1')
+            self.assertEqual(value['models_capability'], 'daily-models-20261106-v4')
             self.assertTrue(value['connected'])
 
     def lock_busy(self):
@@ -285,6 +285,70 @@ class DailyRuntimeTests(unittest.TestCase):
             self.until(lambda:self.health()['state']=='STOPPING')
         finally:executor.__exit__(None,None,None)
         self.settled(session)
+
+    def cleanup_failure_recovers(self,stage):
+        session=self.connected();runtime=session.runtime
+        self.inbound(session,event('saved before shutdown','alice','om_before_cleanup'))
+        self.until(lambda:len(self.sent)==1 and len(self.sockets[0].acks)==1)
+        first_card=self.sent[0]
+        # send() records entry before the receipt commits. Closing in that
+        # interval may correctly enqueue a PATCH with the STOPPING notice.
+        # Compare delivery identities below, not the number of HTTP actions.
+        release=threading.Event();self.addCleanup(release.set)
+        failures=[]
+        target=runtime.store if stage=='RECOVERY' else runtime
+        name='recover_execution' if stage=='RECOVERY' else '_write_health'
+        original=getattr(target,name)
+        def fail_until_released():
+            selected=(stage!='FINAL_HEALTH' or runtime._state in ('CLOSED','FAILED'))
+            if threading.current_thread().name=='daily-close' and selected and not release.is_set():
+                failures.append(1)
+                raise sqlite3.OperationalError('synthetic-private-secret-and-question')
+            return original()
+        with patch.object(target,name,side_effect=fail_until_released):
+            try:
+                self.assertFalse(session.close(.05))
+                self.until(lambda:len(failures)>=2)
+                self.assertFalse(session.wait_closed(0));self.lock_busy()
+                self.assertTrue(runtime._manager.is_alive())
+                self.assertEqual(runtime.status['state'],'STOPPING')
+                release.set();self.settled(session)
+            finally:release.set()
+        self.assertEqual(session.status['code'],'ATTACHMENT_SDK_RUNTIME_FAILED')
+        self.assertEqual(self.health()['state'],'FAILED')
+        log=(self.root/'.local/daily-startup.log').read_text()
+        self.assertNotIn('synthetic-private-secret-and-question',log)
+        records=[json.loads(line) for line in log.splitlines()]
+        failure=[r for r in records if r['code']=='DAILY_CLEANUP_'+stage+'_FAILED']
+        self.assertEqual(len(failure),1)
+        self.assertEqual(failure[0]['exception_type'],'OperationalError')
+        self.assertTrue(failure[0]['frames'])
+        self.assertEqual(set(failure[0]['frames'][-1]),{'file','function','line'})
+        # A new session can acquire ownership after confirmed drain; the
+        # already delivered card is never sent again during cleanup/restart.
+        again=self.connected();self.settled(again)
+        self.assertEqual(sum(item['id']==first_card['id'] for item in self.sent),1)
+        self.assertEqual(len({item['id'] for item in self.sent}),len(self.sent))
+        for item in self.sent[1:]:
+            self.assertEqual(item['purpose'],'update_'+first_card['purpose'])
+            self.assertEqual(item['reply_to'],'om_'+first_card['id'])
+
+    def test_shutdown_health_failure_retries_without_stranding_sdk(self):
+        self.cleanup_failure_recovers('HEALTH')
+
+    def test_shutdown_recovery_failure_retains_ownership_until_recovered(self):
+        self.cleanup_failure_recovers('RECOVERY')
+
+    def test_shutdown_final_health_failure_does_not_resend_delivered_card(self):
+        self.cleanup_failure_recovers('FINAL_HEALTH')
+
+    def test_failed_diagnostic_log_does_not_prevent_worker_shutdown(self):
+        session=self.connected()
+        with patch.object(session.runtime,'_deliver',side_effect=OSError('private-worker-error')), \
+             patch('bridge.daily_startup.log_code',side_effect=OSError('log unavailable')):
+            self.until(lambda:session.wait_closed(0),timeout=8)
+            self.settled(session)
+        self.assertEqual(session.runtime.status['code'],'DAILY_DELIVERY_FAILED')
 
     def ready_video_upload(self):
         from bridge.daily_execution import DailyExecution

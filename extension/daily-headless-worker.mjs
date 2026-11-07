@@ -26,23 +26,37 @@ export function installHeadlessWorker(api,userAgent,{Controller=DailyController,
     if(ready)return controller.restore();
     if(initializing)return initializing;
     initializing=(async()=>{
+      let stage='session';
       try{
         blocked=(await api.storage.session.get('dailyHeadlessPaused')).dailyHeadlessPaused===true;
         if(blocked)return;
+        stage='maintenance';
         if(!await maintenance.ready()){
           await api.storage.local.set({dailyLastStatus:{state:'STOPPED',code:'DAILY_MAINTENANCE_UPDATE_EVENT_REQUIRED',at:Date.now()}});
           // Connect for cancellation/recovery and safe shutdown only. Both
           // client and Host hold business actions until maintenance resolves.
         }
+        stage='bootstrap';
         await remember(api);
         // The server still requires explicit binding, origin and executor lock.
+        stage='enable';
         await api.storage.local.set({dailyServiceV1:{enabled:true}});
         ready=true;
+        stage='connect';
         await controller.restore();
       }catch(error){
+        if(stage==='bootstrap'&&error?.code==='DAILY_HEADLESS_BOOTSTRAP_PENDING'){
+          // Native has not connected and no task has been claimed. Use the
+          // existing persistent wake alarm instead of latching a startup race.
+          try{
+            await api.alarms.create('daily-service-reconnect-v1',{periodInMinutes:1});
+            await api.storage.local.set({dailyLastStatus:{state:'STARTING',code:error.code,stage,at:Date.now()}});
+            return;
+          }catch{stage='bootstrap-recheck';}
+        }
         blocked=true;
         await api.storage.session.set({dailyHeadlessPaused:true});
-        await api.storage.local.set({dailyLastStatus:{state:'STOPPED',code:'DAILY_HEADLESS_BOOTSTRAP_UNCONFIRMED',at:Date.now()}});
+        await api.storage.local.set({dailyLastStatus:{state:'STOPPED',code:'DAILY_HEADLESS_BOOTSTRAP_UNCONFIRMED',stage,at:Date.now()}});
       }finally{initializing=null;}
     })();
     return initializing;

@@ -14,7 +14,7 @@ from .daily_status import stop_requested
 from .daily_video_results import DailyVideoResults, CAPABILITY, REFERENCE_CAPABILITY, is_video
 from .daily_image_results import DailyImageResults
 from .daily_image_browser import BrowserImageReads, CAPABILITY as IMAGE_BROWSER_CAPABILITY
-from .daily_model_support import CAPABILITY as MODELS_CAPABILITY, is_image
+from .daily_model_support import CAPABILITY as MODELS_CAPABILITY, PREVIOUS_CAPABILITY as PREVIOUS_MODELS_CAPABILITY, is_image
 from .daily_video_recovery import CAPABILITY as RECOVERY_CAPABILITY, scheduled, begin_read, fail_read
 from .domain import BridgeError
 from .lock import ProcessLock
@@ -102,17 +102,28 @@ class DailyNativeHost:
         try:self.health();return False
         except Exception:return True
 
-    def _request(self,job):
+    def _request(self,job,*,read_only=False):
         snap=job['snapshot']
         if isinstance(snap,str):snap=json.loads(snap)
         with closing(self.store.connect()) as c:
             topic=self.store.topic(c,snap['session_id'],job['scope'])
             batch=dict(c.execute('SELECT * FROM daily_batches WHERE id=?',(snap['batch_id'],)).fetchone())
+            anchor=(topic['last_question_id'],topic['last_answer_id'])
+            if snap.get('seedance_draft'):
+                from .daily_seedance_drafts import assert_final_binding, configuration_matches, final_anchor
+                bound={**job,'session_id':snap['session_id'],'batch_id':snap['batch_id']}
+                if read_only:
+                    require(configuration_matches(c,bound,topic,snap),'DAILY_VIDEO_DRAFT_BINDING_INVALID')
+                else:
+                    assert_final_binding(c,bound,topic,snap)
+                anchor=final_anchor(snap)
         files=json.loads(batch['spool_ref'])['files'] if snap['files'] else []
         return {'task_id':job['id'],'session_id':snap['session_id'],'model':snap['model'],
                 'question':snap['question'],'parameters':snap['parameters'],'files':files,
                 'target_url':topic['poe_url'] or snap['model']['url'],
-                'last_question_id':topic['last_question_id'],'last_answer_id':topic['last_answer_id']}
+                'last_question_id':anchor[0],'last_answer_id':anchor[1],
+                **({'seedance_draft':snap['seedance_draft']} if snap.get('seedance_draft') else {}),
+                **({'seedance_context':snap['seedance_context']} if 'seedance_context' in snap else {})}
 
     def dirty(self):
         with closing(self.store.connect()) as c:
@@ -140,7 +151,7 @@ class DailyNativeHost:
                     result['result_wait'] = read(c, row['task_id'])
                     result['job'] = result['result_wait']['job']
         if 'job' not in result:
-            result['job'] = self._request(dict(job))
+            result['job'] = self._request(dict(job),read_only=True)
         if self.recovery_capability == RECOVERY_CAPABILITY and self.video_results.enabled:
             with closing(self.store.connect()) as c:
                 found = scheduled(self.store, c, row['task_id'])
@@ -169,6 +180,7 @@ class DailyNativeHost:
                 'wait_update':{'task_id','state','binding'},
                 'wait_reader':{'task_id','event','reader'},
                 'wait_complete':{'task_id','reader','proof'},
+                'wait_draft_ready':{'task_id','reader','binding','draft_id'},
                 'wait_delivery':{'task_id'},'wait_release':{'task_id'},
                 'wait_close':{'task_id','role','stage','document','binding'},
                 'wait_video_begin':{'task_id','reader','proof'},
@@ -180,6 +192,7 @@ class DailyNativeHost:
                 'complete':{'task_id','document_id','tab_id','permit','question_id','answer_id','answer'},
                 'images_complete':{'task_id','document_id','tab_id','permit','question_id','answer_id','images'},
                 'video_begin':{'task_id','document_id','tab_id','permit','question_id','answer_id','declared_size'},
+                'video_draft_ready':{'task_id','document_id','tab_id','permit','question_id','answer_id','draft_id'},
                 'video_recover':{'task_id','document_id','tab_id','transfer_id'},
                 'video_link_recover':{'task_id','document_id','tab_id','transfer_id'},
                 'video_link':{'task_id','document_id','tab_id','transfer_id','url','checked_at_ms'},
@@ -217,7 +230,7 @@ class DailyNativeHost:
                     'DAILY_IMAGE_CAPABILITY_UNSUPPORTED')
         if action=='hello' and 'models_capability' in obj:
             expected.add('models_capability')
-            require(obj['models_capability']==MODELS_CAPABILITY,'DAILY_MODEL_CAPABILITY_UNSUPPORTED')
+            require(obj['models_capability'] in (MODELS_CAPABILITY,PREVIOUS_MODELS_CAPABILITY),'DAILY_MODEL_CAPABILITY_UNSUPPORTED')
         if action=='hello' and 'wait_capability' in obj:
             from .daily_answer_wait import CAPABILITY as WAIT_CAPABILITY
             expected.add('wait_capability')
@@ -283,7 +296,8 @@ class DailyNativeHost:
                     with closing(self.store.connect()) as c:
                         reply['image_read']=self.image_reads.offer(c,self.image_reads.active(c))
             if self.models_capability:
-                reply['models_capability'] = MODELS_CAPABILITY if value.get('models_capability')==MODELS_CAPABILITY else None
+                reply['models_capability'] = (MODELS_CAPABILITY if self.models_capability==MODELS_CAPABILITY
+                                             and value.get('models_capability')==MODELS_CAPABILITY else None)
             if self.wait_capability:
                 reply['result_wait_available']=True
                 if not maintenance_control and reply['dirty'] and reply['dirty'].get('result_wait'):
@@ -520,6 +534,17 @@ class DailyNativeHost:
                         if is_image(self.job['snapshot']):
                             require(self.models_capability==MODELS_CAPABILITY and self.image_results.enabled,'DAILY_MODEL_CAPABILITY_NOT_READY')
                         waiting.finish(self.store,task,lease,obj['reader'],obj['proof'],self.clock());reply={'complete':True}
+                    elif action=='wait_draft_ready':
+                        require(self.models_capability==MODELS_CAPABILITY,'DAILY_MODEL_CAPABILITY_NOT_READY')
+                        with closing(self.store.connect()) as c:
+                            original,value=waiting.checked(c,task,lease)
+                            require(value['reader_phase']=='BOUND' and obj['reader']==value['reader']
+                                and obj['binding']==value['binding'] and value['binding']['answer_id'],
+                                'DAILY_VIDEO_DRAFT_SOURCE_UNVERIFIED')
+                        from .daily_seedance_drafts import record_source
+                        record_source(self.store,task,lease,original['document_id'],original['tab_id'],
+                            original['submission_id'],value['binding']['question_id'],value['binding']['answer_id'],obj['draft_id'])
+                        reply={'recorded':True}
                     elif action.startswith('wait_video_'):
                         require(self.video_capability==CAPABILITY and self.video_results.enabled,'DAILY_VIDEO_CAPABILITY_NOT_READY')
                         job,value=waiting.video_context(self.store,task,lease,obj['reader'],
@@ -593,6 +618,16 @@ class DailyNativeHost:
                         from .daily_answer_wait import video_started
                         video_started(self.store,task,lease,transfer)
                     reply={'transfer_id':transfer}
+                elif action=='video_draft_ready':
+                    require(self.models_capability==MODELS_CAPABILITY,'DAILY_MODEL_CAPABILITY_NOT_READY')
+                    from .daily_answer_wait import read as read_wait
+                    with closing(self.store.connect()) as c:
+                        wait=read_wait(c,task)
+                        require(wait is None or wait['reader_phase']=='NONE','DAILY_WAIT_READ_ONLY')
+                    from .daily_seedance_drafts import record_source
+                    record_source(self.store,task,lease,obj['document_id'],obj['tab_id'],obj['permit'],
+                        obj['question_id'],obj['answer_id'],obj['draft_id'])
+                    reply={'recorded':True}
                 elif action=='video_chunk':
                     size=self.video_results.append(task,lease,obj['document_id'],obj['tab_id'],obj['transfer_id'],
                                                    obj['offset'],obj['data'],chunk_bytes=self.chunk_bytes)

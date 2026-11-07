@@ -408,13 +408,24 @@ class DailyFileReceiver {
 
 return Object.freeze({DAILY_STREAM_FORMAT:DAILY_STREAM_FORMAT,DAILY_FILE_LIMIT:DAILY_FILE_LIMIT,DAILY_FILE_COUNT:DAILY_FILE_COUNT,DAILY_BATCH_LIMIT:DAILY_BATCH_LIMIT,DAILY_CHUNK_BYTES:DAILY_CHUNK_BYTES,DAILY_FRAME_LIMIT:DAILY_FRAME_LIMIT,BlobFileBackend:BlobFileBackend,DailyFileReceiver:DailyFileReceiver});
 })();
-// daily-video.mjs sha256 c3f1894a724c15b76f7f472598dbc1fa99e60bef5d6a01cd75eec827b85ed0ce
+// daily-video.mjs sha256 86be373650892d591ee25e564ff1a388542fce21854dbc5049fbb0b20aa383ba
 modules["daily-video.mjs"] = (()=>{
 // Observed Omni result layout, 2026-09-20. No generation, arbitrary URL input,
 // privileged cross-origin fetch, whole-file buffering, or automatic retries.
 const {chunkSize,encodeChunk}=modules["daily-transfer.mjs"];
 const fail = code => Object.assign(new Error(code), {dailyCode: code});
 const require = (condition, code) => { if (!condition) throw fail(code); };
+// A MOV result is eligible only for the new task contract that explicitly
+// froze that output format. Old snapshots keep their MP4-only contract.
+function expectedDailyVideoMime(job = null) {
+  if (job?.model?.id === 'Seedance-2.5-EL' && job.model.profile === 'seedance-25-el-video-v2') {
+    require(['mp4', 'mov'].includes(job.parameters?.format), 'DAILY_VIDEO_FORMAT_UNSUPPORTED');
+    return job.parameters.format === 'mov' ? 'video/quicktime' : 'video/mp4';
+  }
+  return 'video/mp4';
+}
+const videoSource = value => typeof value === 'string'
+  && /^https:\/\/pfst\.cf2\.poecdn\.net\/base\/video\/[A-Za-z0-9_-]{1,256}(?:\?pmaid=[0-9]{1,20})?$/u.test(value);
 const classes = (root, prefix) => [...root.querySelectorAll('[class]')].filter(node =>
   [...node.classList].some(name => name.startsWith(prefix)));
 // Four fixed locations, bounded counts (2 means 2+) and booleans only. Keep
@@ -454,7 +465,8 @@ function isBoundVideoPlayback(event, media) {
   return slider && ['input','change'].includes(event.type);
 }
 
-function inspectDailyVideoResult(row, visible) {
+function inspectDailyVideoResult(row, visible, job = null) {
+  const mime = expectedDailyVideoMime(job);
   require(row?.isConnected && /^message-[1-9][0-9]{0,23}$/u.test(row.id)
     && classes(row, 'Message_leftSideMessageBubble__').length === 1,
   'DAILY_VIDEO_RESULT_UNVERIFIED');
@@ -472,11 +484,19 @@ function inspectDailyVideoResult(row, visible) {
     const type = files.length === 1 && files[0].tagName === 'A'
       && [...files[0].classList].some(name => name.startsWith('Attachments_attachment__'));
     const shown = contained && visible(groups[0]) && visible(files[0]);
-    const url = files.length === 1
-      && /^https:\/\/pfst\.cf2\.poecdn\.net\/base\/video\/[A-Za-z0-9_-]{1,256}(?:\?pmaid=[0-9]{1,20})?$/u
-        .test(files[0].getAttribute('href') ?? '');
+    const url = files.length === 1 && videoSource(files[0].getAttribute('href'));
     require(contained && type && shown && url, layoutCode('PREVIEW',
       {G: groups.length, F: files.length, C: contained, T: type, V: shown, U: url}));
+    // Compatibility candidate: some MOV codecs cannot mount a Chrome player.
+    // Use only the bound completed answer's unique original video file link;
+    // HEAD/download must still prove video/quicktime before any delivery.
+    // No dimensions are invented when the original cannot be decoded.
+    if (mime === 'video/quicktime') {
+      require(!row.querySelector('audio,video,source,iframe')
+        && groups[0].querySelectorAll('a').length === 1, 'DAILY_VIDEO_RESULT_UNVERIFIED');
+      return {ready: true, player: null, source: files[0].getAttribute('href'),
+        mime, width: null, height: null, duration: null};
+    }
     return {ready: false, loading_stage: 'file_preview'};
   }
   const contained = attachments.length === 1 && players.length === 1 && videos.length === 1
@@ -511,17 +531,25 @@ function inspectDailyVideoResult(row, visible) {
   require(downloads.length <= 1, layoutCode('BUTTONS', {N: downloads.length}));
   if (mounting) return {ready: false, player: players[0], loading_stage: 'player_mounting'};
   const player = players[0], video = videos[0], sources = [...video.querySelectorAll('source')];
-  require(sources.length <= 1 && !video.getAttribute('src') && !video.error,
+  require(sources.length <= 1 && !video.getAttribute('src') && (mime === 'video/quicktime' || !video.error),
     'DAILY_VIDEO_MEDIA_UNVERIFIED');
   let source = null;
   if (sources.length) {
-    require(sources[0].getAttribute('type') === 'video/mp4', 'DAILY_VIDEO_FORMAT_UNSUPPORTED');
+    require(sources[0].getAttribute('type') === mime, 'DAILY_VIDEO_FORMAT_UNSUPPORTED');
     source = sources[0].getAttribute('src');
     // Even a loading placeholder cannot introduce an unrelated source.
-    require(typeof source === 'string'
-      && /^https:\/\/pfst\.cf2\.poecdn\.net\/base\/video\/[A-Za-z0-9_-]{1,256}$/u.test(source)
+    require(videoSource(source)
       && (!(video.currentSrc || video.readyState >= 2) || video.currentSrc === source),
     'DAILY_VIDEO_SOURCE_UNVERIFIED');
+  }
+  if (mime === 'video/quicktime' && sources.length && visible(player)) {
+    require(downloads.length === 1 && downloads[0].tagName === 'BUTTON'
+      && !downloads[0].disabled && downloads[0].getAttribute('aria-disabled') !== 'true'
+      && downloads[0].getAttribute('data-downloading') === 'false', 'DAILY_VIDEO_DOWNLOAD_UNAVAILABLE');
+    // The original MOV download does not depend on local codec support. Keep
+    // optional decode metadata absent across lazy-player transitions so its
+    // late availability cannot invalidate a transfer of this same file.
+    return {ready: true, player, source, mime, width: null, height: null, duration: null};
   }
   if (!visible(player)) {
     // Observed lazy transition: own opacity=0 with no source/busy=true,
@@ -550,7 +578,7 @@ function inspectDailyVideoResult(row, visible) {
     && Number.isSafeInteger(video.videoWidth) && video.videoWidth > 0
     && Number.isSafeInteger(video.videoHeight) && video.videoHeight > 0,
   'DAILY_VIDEO_METADATA_UNVERIFIED');
-  return {ready: true, player, source, mime: 'video/mp4', width: video.videoWidth,
+  return {ready: true, player, source, mime, width: video.videoWidth,
     height: video.videoHeight, duration: video.duration};
 }
 
@@ -558,7 +586,7 @@ function inspectDailyVideoResult(row, visible) {
 // No response body, cookies, redirects or arbitrary URL supplied by a task.
 async function inspectDailyVideoLink({inspect, window: win = globalThis}) {
   const media = inspect();
-  require(media.ready, 'DAILY_VIDEO_RESULT_UNVERIFIED');
+  require(media.ready && ['video/mp4','video/quicktime'].includes(media.mime), 'DAILY_VIDEO_RESULT_UNVERIFIED');
   const controller = new win.AbortController();
   let timer, response;
   try {
@@ -579,7 +607,7 @@ async function inspectDailyVideoLink({inspect, window: win = globalThis}) {
     'DAILY_VIDEO_SOURCE_CHANGED');
   const available = response?.status === 200 && !response.redirected
     && ['basic','cors'].includes(response.type) && response.url === media.source
-    && response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'video/mp4';
+    && response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === media.mime;
   return available ? {available:true, url:media.source, checked_at_ms:Date.now()}
     : {available:false};
 }
@@ -611,7 +639,7 @@ class DailyVideoDownload {
     this.state = 'OPENING'; // A failed fetch may never be restarted on this task.
     try {
       this.media = this.inspect();
-      require(this.media.ready, 'DAILY_VIDEO_RESULT_UNVERIFIED');
+      require(this.media.ready && ['video/mp4','video/quicktime'].includes(this.media.mime), 'DAILY_VIDEO_RESULT_UNVERIFIED');
       this.controller = new this.win.AbortController();
       this.win.addEventListener?.('pagehide', this.pagehide, {once: true});
       const response = await this.bounded(() => this.win.fetch(this.media.source, {
@@ -622,7 +650,7 @@ class DailyVideoDownload {
       require(this.state === 'OPENING' && response.status === 200 && !response.redirected
         && ['basic','cors'].includes(response.type) && response.url === this.media.source,
       'DAILY_VIDEO_DOWNLOAD_RESPONSE_UNVERIFIED');
-      require(response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'video/mp4',
+      require(response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === this.media.mime,
         'DAILY_VIDEO_FORMAT_UNSUPPORTED');
       const length = response.headers.get('content-length');
       const encoded = response.headers.get('content-encoding');
@@ -695,7 +723,7 @@ class DailyVideoDownload {
   }
 }
 
-return Object.freeze({isBoundVideoPlayback:isBoundVideoPlayback,inspectDailyVideoResult:inspectDailyVideoResult,inspectDailyVideoLink:inspectDailyVideoLink,DailyVideoDownload:DailyVideoDownload});
+return Object.freeze({expectedDailyVideoMime:expectedDailyVideoMime,isBoundVideoPlayback:isBoundVideoPlayback,inspectDailyVideoResult:inspectDailyVideoResult,inspectDailyVideoLink:inspectDailyVideoLink,DailyVideoDownload:DailyVideoDownload});
 })();
 // daily-image.mjs sha256 8047be107fab3e6b1eff697d18812c519492d5acb6b671bfd64cb19122fe8509
 modules["daily-image.mjs"] = (()=>{
@@ -879,7 +907,19 @@ class DailyImageDownload {
 
 return Object.freeze({inspectDailyImages:inspectDailyImages,inspectDailyImageLink:inspectDailyImageLink,DailyImageDownload:DailyImageDownload});
 })();
-// daily-page.mjs sha256 4d0ce87844f4e7bd078abf8e8abb9b0481d659903247c4f5fa864a000cf181b2
+// daily-seedance-draft.mjs sha256 453a597d2c8c10dcaff24cd5074e1ad636a9263cd8a752dd628baad873361db2
+modules["daily-seedance-draft.mjs"] = (()=>{
+// Only parse a labelled ID from the already-bound completed assistant result.
+// Never use a task input, an arbitrary code block, or the account's last draft.
+function seedanceDraftId(text) {
+  if(typeof text!=='string')return null;
+  const ids=[...text.matchAll(/(?:\bDraft\s+ID|草稿\s*(?:ID|编号))\s*[:：]\s*[`"“]?([A-Za-z0-9_-]{1,128})(?![A-Za-z0-9_-])/giu)].map(m=>m[1]);
+  return ids.length===1?ids[0]:null;
+}
+
+return Object.freeze({seedanceDraftId:seedanceDraftId});
+})();
+// daily-page.mjs sha256 6818fbdee9c91bb4dfff11e0136aa5036b5fee06a2615ede2d1eda69cc8504ae
 modules["daily-page.mjs"] = (()=>{
 // Ordinary daily path. Selectors are reused from the historical Poe adapters;
 // this module and fixtures do not establish current upstream compatibility.
@@ -887,6 +927,7 @@ modules["daily-page.mjs"] = (()=>{
 // persistent task/intent/outbox and must record intent BEFORE submit().
 const {inspectDailyVideoResult,inspectDailyVideoLink,DailyVideoDownload,isBoundVideoPlayback}=modules["daily-video.mjs"];
 const {inspectDailyImages,DailyImageDownload,inspectDailyImageLink}=modules["daily-image.mjs"];
+const {seedanceDraftId}=modules["daily-seedance-draft.mjs"];
 function createDailyPageAdapter({document: doc = globalThis.document,
   window: win = globalThis, location: loc = globalThis.location} = {}) {
   const CHAT = /^https:\/\/poe\.com\/chat\/[A-Za-z0-9]{8,64}$/u;
@@ -928,9 +969,23 @@ function createDailyPageAdapter({document: doc = globalThis.document,
       ['web_search', 'Generation', 'Web Search', null],
       ['reasoning_effort', 'Generation', 'Effort', ['low', 'medium', 'high', 'xhigh', 'max']],
       ['show_reasoning', 'Generation', 'Show reasoning', null]]},
+    'gemini-argon-v1': {id: 'Gemini-4-Argon', specs: [
+      ['web_search', 'Web Search', 'Enable Web Search', null],
+      ['thinking_level', 'Thinking Level', 'Thinking Level', ['low', 'medium', 'high']]]},
+    'muse-wonder-v1': {id: 'Muse-Wonder-1.0', specs: [
+      ['reasoning_effort', 'Reasoning', 'Reasoning effort', ['minimal', 'low', 'medium', 'high', 'xhigh']]]},
+    'claude-sonnet-v1': {id: 'Claude-Sonnet-5.5', specs: [
+      ['web_search', 'Generation', 'Web Search', null],
+      ['reasoning_effort', 'Generation', 'Effort', ['low', 'medium', 'high', 'xhigh', 'max']],
+      ['show_reasoning', 'Generation', 'Show reasoning', null]]},
     'sunburst-image-v1': {id: 'GPT-Image-2.5-Sunburst', specs: [
       ['aspect_ratio', 'Generation', 'Aspect Ratio', ['auto', '1024x1024', '1536x1024', '1024x1536']],
       ['quality', 'Generation', 'Quality', ['auto', 'low', 'medium', 'high', 'xhigh', 'max']]]},
+    // Exact logged-in 2.6 controls observed 2026-11-06; 2.5 stays frozen.
+    'sunburst-26-image-v1': {id: 'GPT-Image-2.6-Sunburst', specs: [
+      ['aspect_ratio', 'Generation', 'Aspect Ratio', ['auto', '1024x1024', '1536x1024', '1024x1536']],
+      ['quality', 'Generation', 'Quality', ['auto', 'low', 'medium', 'high', 'xhigh', 'max']],
+      ['complexity', 'Generation', 'Complexity', ['low', 'medium', 'high']]]},
     'omni-video-v1': {id: 'Gemini-Omni-1.1-Flash', specs: [
       ['task', 'Generation', 'Task', ['Auto']],
       ['resolution', 'Generation', 'Resolution', ['360p', '720p', '1080p', '4K']],
@@ -939,9 +994,29 @@ function createDailyPageAdapter({document: doc = globalThis.document,
       ['task', 'Generation', 'Task', ['Auto', 'Use references']],
       ['resolution', 'Generation', 'Resolution', ['360p', '720p', '1080p', '4K']],
       ['aspect_ratio', 'Generation', 'Aspect ratio', ['16:9', '9:16']]]},
+    'omni-12-video-v1': {id: 'Gemini-Omni-1.2-Flash', specs: [
+      ['task', 'Generation', 'Task', ['Auto', 'Use references']],
+      ['resolution', 'Generation', 'Resolution', ['360p', '720p', '1080p', '4K']],
+      ['aspect_ratio', 'Generation', 'Aspect ratio', ['16:9', '9:16']]]},
+    'seedance-25-el-video-v1': {id: 'Seedance-2.5-EL', specs: [
+      ['task', 'Video Settings', 'Mode', ['Auto', 'Text-to-Video', 'First Frame', 'First + Last Frame', 'Multimodal Reference']],
+      ['resolution', 'Video Settings', 'Resolution', ['480p', '720p', '1080p']],
+      ['aspect_ratio', 'Video Settings', 'Aspect Ratio', ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16']],
+      ['duration', 'Video Settings', 'Duration (seconds)', Array.from({length:27}, (_,i)=>String(i+4))],
+      ['generate_audio', 'Video Settings', 'Generate Audio', null]]},
   };
-  const isVideo = job => ['omni-video-v1', 'omni-video-v2'].includes(job.model.profile);
-  const isImage = job => job.model.profile === 'sunburst-image-v1';
+  profiles['omni-12-video-v2'] = {id:'Gemini-Omni-1.2-Flash',specs:profiles['omni-12-video-v1'].specs.map(spec=>
+    spec[0]==='task'?[...spec.slice(0,3),['Auto','Use references','First and last frame (2 images)','Extend scene']]:spec)};
+  profiles['seedance-25-el-video-v2'] = {id:'Seedance-2.5-EL',specs:[
+    ...profiles['seedance-25-el-video-v1'].specs.map(spec=>spec[0]==='aspect_ratio'?[...spec.slice(0,3),['auto',...spec[3]]]:spec),
+    ['draft','Video Settings','Draft Mode',['off','draft','final']],
+    ['custom','Video Settings','Custom Duration',null],
+    ['format','Video Settings','Output Format',['mp4','mov']],
+    ['seed','Video Settings','Seed','integer-text'],
+    ['negative','Video Settings','Negative Prompt (advisory)','text']]};
+  const isSeedance = job => ['seedance-25-el-video-v1','seedance-25-el-video-v2'].includes(job.model.profile);
+  const isVideo = job => ['omni-video-v1', 'omni-video-v2', 'omni-12-video-v1','omni-12-video-v2', 'seedance-25-el-video-v1','seedance-25-el-video-v2'].includes(job.model.profile);
+  const isImage = job => ['sunburst-image-v1', 'sunburst-26-image-v1'].includes(job.model.profile);
   const fail = code => { throw Object.assign(new Error(code), {dailyCode: code}); };
   const require = (condition, code) => { if (!condition) fail(code); };
   const list = (root, selector) => Array.from(root.querySelectorAll(selector));
@@ -1000,15 +1075,26 @@ function createDailyPageAdapter({document: doc = globalThis.document,
     const label = job.model.label ?? (job.model.id === 'muse-spark-1-1' ? 'Muse-Spark-1.1' : job.model.id);
     require(text(label, 256), 'DAILY_PAGE_JOB_INVALID');
     const keys = Object.keys(job.parameters).sort();
-    require(job.model.id !== 'Gemini-Omni-1.1-Flash' || isVideo(job),
+    require(!['Gemini-Omni-1.1-Flash', 'Gemini-Omni-1.2-Flash', 'Seedance-2.5-EL'].includes(job.model.id) || isVideo(job),
       'DAILY_PAGE_PARAMETERS_UNVERIFIED');
-    require(job.model.id !== 'GPT-Image-2.5-Sunburst' || isImage(job), 'DAILY_PAGE_PARAMETERS_UNVERIFIED');
+    require(!['GPT-Image-2.5-Sunburst', 'GPT-Image-2.6-Sunburst'].includes(job.model.id) || isImage(job),
+      'DAILY_PAGE_PARAMETERS_UNVERIFIED');
     if (job.model.profile !== 'candidate') {
       const profile = profiles[job.model.profile];
       require(job.model.id === profile.id && same(keys, profile.specs.map(spec => spec[0]).sort())
         && same(keys, Object.keys(job.model.parameters).sort()), 'DAILY_PAGE_PARAMETERS_UNVERIFIED');
       for (const [key, , , options] of profile.specs) {
         const supported = options ?? [false, true], declared = job.model.parameters[key];
+        if (options === 'text' || options === 'integer-text') {
+          const expected = options === 'integer-text' ? ['default','format','type'] : ['default','type'];
+          require(plain(declared) && same(Object.keys(declared).sort(),expected) && declared.type==='text'
+            && declared.default==='' && (options!=='integer-text'||declared.format==='integer')
+            && typeof job.parameters[key]==='string'
+            && !/[\u0000-\u0008\u000b-\u001f]/u.test(job.parameters[key])
+            && (options!=='integer-text'||/^(?:-?[0-9]+)?$/u.test(job.parameters[key])),
+          'DAILY_PAGE_PARAMETERS_UNVERIFIED');
+          continue;
+        }
         require(plain(declared) && Array.isArray(declared.options) && declared.options.length > 0
           && declared.options.every(option => supported.includes(option))
           && declared.options.includes(declared.default) && declared.options.includes(job.parameters[key]),
@@ -1023,6 +1109,37 @@ function createDailyPageAdapter({document: doc = globalThis.document,
     require(Array.isArray(job.files) && job.files.length <= 5, 'DAILY_PAGE_FILES_INVALID');
     require(!isVideo(job) || job.parameters.task !== 'Use references' || job.files.length > 0,
       'DAILY_VIDEO_REFERENCE_REQUIRED');
+    if (job.model.profile==='omni-12-video-v2') {
+      require(!['First and last frame (2 images)','Extend scene'].includes(job.parameters.task)||job.files.length>0,
+        'DAILY_VIDEO_REFERENCE_REQUIRED');
+      require(job.parameters.task!=='First and last frame (2 images)'||job.files.length<=2,'DAILY_VIDEO_FIRST_LAST_COUNT');
+    }
+    const finishing = job.model.profile==='seedance-25-el-video-v2' && job.parameters.draft==='final';
+    const draftContext=job.seedance_context??job.seedance_draft;
+    require(job.seedance_context==null || (finishing && plain(draftContext)
+      && same(Object.keys(draftContext).sort(),['answer_id','question_id','task_id'])
+      && /^[0-9a-f]{32}$/u.test(draftContext.task_id) && draftContext.task_id!==job.task_id),
+    'DAILY_VIDEO_DRAFT_SOURCE_UNVERIFIED');
+    if (job.model.profile==='seedance-25-el-video-v2') {
+      require(job.parameters.draft!=='draft'||job.parameters.resolution==='480p','DAILY_VIDEO_DRAFT_RESOLUTION_REQUIRED');
+      require(!finishing || (!first && job.parameters.resolution==='1080p' && job.files.length===0
+        && plain(job.seedance_draft) && same(Object.keys(job.seedance_draft).sort(),['answer_id','draft_id','question_id','source_task_id'])
+        && /^[0-9a-f]{32}$/u.test(job.seedance_draft.source_task_id)
+        && /^[A-Za-z0-9_-]{1,128}$/u.test(job.seedance_draft.draft_id)
+        && MID.test(job.seedance_draft.question_id) && MID.test(job.seedance_draft.answer_id)
+        && job.seedance_draft.question_id!==job.seedance_draft.answer_id
+        && draftContext.question_id===job.last_question_id && draftContext.answer_id===job.last_answer_id),
+      'DAILY_VIDEO_DRAFT_SOURCE_UNVERIFIED');
+    }
+    require(finishing || job.seedance_draft==null,'DAILY_VIDEO_DRAFT_SOURCE_UNVERIFIED');
+    if (isSeedance(job) && !finishing) {
+      const mode = job.parameters.task, count = job.files.length;
+      require(mode !== 'Text-to-Video' || count === 0, 'DAILY_VIDEO_TEXT_MODE_HAS_FILES');
+      require(!['First Frame','First + Last Frame','Multimodal Reference'].includes(mode) || count > 0,
+        'DAILY_VIDEO_REFERENCE_REQUIRED');
+      require(mode !== 'First Frame' || count === 1, 'DAILY_VIDEO_FIRST_FRAME_COUNT');
+      require(mode !== 'First + Last Frame' || count === 2, 'DAILY_VIDEO_FIRST_LAST_COUNT');
+    }
     const ids = new Set();
     const files = job.files.map(file => {
       require(plain(file) && typeof file.file_id === 'string' && /^[0-9a-f]{32}$/u.test(file.file_id)
@@ -1039,7 +1156,9 @@ function createDailyPageAdapter({document: doc = globalThis.document,
         parameters: Object.fromEntries(Object.keys(job.model.parameters).sort().map(key => [key, job.model.parameters[key]]))},
       target_url: job.target_url, last_question_id: first ? null : job.last_question_id,
       last_answer_id: first ? null : job.last_answer_id, question: job.question,
-      parameters: Object.fromEntries(keys.map(key => [key, job.parameters[key]])), files};
+      parameters: Object.fromEntries(keys.map(key => [key, job.parameters[key]])), files,
+      ...(finishing?{seedance_draft:{...job.seedance_draft}}:{}),
+      ...(job.seedance_context?{seedance_context:{...job.seedance_context}}:{})};
   }
   function owned(job, {cancelling = false} = {}) {
     const copy = jobCopy(job);
@@ -1207,7 +1326,7 @@ function createDailyPageAdapter({document: doc = globalThis.document,
     const cards = strips.length ? Array.from(strips[0].children) : [];
     require(cards.every(card => has(card, 'ChatMessageInputAttachments_attachment__') && contextVisible(card)),
       'DAILY_PAGE_ATTACHMENTS_UNVERIFIED');
-    const busy = list(main, 'button[aria-label="Stop message"],button[aria-label="Stop generating"]').some(contextVisible);
+    const busy = list(main, 'button[aria-label="Stop message"],button[aria-label="Stop generating"],button[aria-label="停止信息"]').some(contextVisible);
     return {main, rows, input, send, labels, wrapper, fileInput: uploads[0] ?? null, cards, busy, contextVisible,
       newChatVisible: node => visible(node, titleBackground ?? background),
       backgroundBlocked: background !== null || titleBackground !== null};
@@ -1222,10 +1341,23 @@ function createDailyPageAdapter({document: doc = globalThis.document,
     const ids = p.rows.map(row => row.id);
     require(ids.every(id => MID.test(id)) && new Set(ids).size === ids.length, 'DAILY_PAGE_MESSAGE_UNVERIFIED');
     if (!job.last_answer_id) {
-      if (preparing) require(p.rows.length === 0 && list(p.main, 'p').some(node =>
+      // This bot displays one static, completed welcome message on an empty
+      // model page. It is not an answer to our question. Match its exact text
+      // and author; never skip arbitrary assistant history or user messages.
+      const first = p.rows[0], names = first ? classes(first, 'BotHeader_name__').filter(p.contextVisible) : [];
+      const welcome = isSeedance(job) && first && rowRole(first) === 'assistant'
+        && first.getAttribute('data-complete') === 'true' && names.length === 1
+        && names[0].textContent.trim() === 'Seedance-2.5-EL'
+        && [
+          'Real faces are typically blocked by the model. To work around this, generate a starting image with Seedream-5.0-Pro and upload that here. Only freshly generated images pass, and edited images (even edited with Seedream) may be blocked.',
+          // The same first message is localized when the real chat is created.
+          '真实人脸通常会被模型屏蔽。若要绕过此限制，请使用Seedream-5.0-Pro生成一张初始图片并上传至此。只有全新生成的图片才能通过，经过编辑的图片（即使用Seedream编辑）也可能被屏蔽。',
+        ].includes(display(bodyText(first, p.contextVisible)));
+      const rows = welcome ? p.rows.slice(1) : p.rows;
+      if (preparing) require(rows.length === 0 && list(p.main, 'p').some(node =>
         !closestClass(node, 'ChatMessage_chatMessage__') && p.newChatVisible(node) && node.textContent.trim() === p.labels.newChat),
       'DAILY_PAGE_CHAT_NOT_EMPTY');
-      return p.rows;
+      return rows;
     }
     const user = ids.indexOf(job.last_question_id), answer = ids.indexOf(job.last_answer_id);
     require(user >= 0 && answer === user + 1 && rowRole(p.rows[user]) === 'user'
@@ -1394,10 +1526,185 @@ function createDailyPageAdapter({document: doc = globalThis.document,
     require(new Set(Object.values(result)).size === specs.length, 'DAILY_PAGE_PARAMETERS_UNAVAILABLE');
     return result;
   }
+
+  const seedanceModes = {auto:'Auto',t2v:'Text-to-Video',i2v_first:'First Frame',
+    i2v_both:'First + Last Frame',reference:'Multimodal Reference'};
+  function seedanceControls(state, tab) {
+    const panel = state.panel, animated = ownedAnimatedPopover(state, panel) ? panel : null;
+    const available = node => visible(node, null, animated) && !disabled(node) && !node.readOnly;
+    const code = 'DAILY_PAGE_PARAMETERS_UNAVAILABLE';
+    require(panel?.isConnected && panelLike(panel) && visible(panel, null, animated)
+      && (panel.getAttribute('data-status') === 'open' || animated), code);
+    const containers = classes(panel, 'ChatMessageCustomUIButton_customUITopLevelContainer__');
+    require(containers.length === 1, code);
+    const sections = list(containers[0], '[data-pdl-collapsible-card-root]');
+    require(sections.length === 1 && list(sections[0], 'button[data-pdl-collapsible-card-header]').length === 1
+      && list(sections[0], 'button[data-pdl-collapsible-card-header]')[0].textContent.trim() === 'Video Settings', code);
+    const section = sections[0], tabs = list(section, 'button[role="tab"]');
+    require(same(tabs.map(node=>node.textContent.trim()), ['Basic','Advanced']) && tabs.every(available)
+      && tabs.filter(node=>has(node,'Tab_isActive__')).length === 1, code);
+    if (!tab) return {tabs};
+    require(has(tabs[['Basic','Advanced'].indexOf(tab)],'Tab_isActive__'), code);
+    let specs = tab === 'Basic' ? [
+      ['task','Mode',Object.keys(seedanceModes)],['draft','Draft Mode',['off','draft','final']],
+      ['resolution','Resolution',['480p','720p','1080p']],['aspect_ratio','Aspect Ratio','ratio'],
+      ['custom','Custom Duration','checkbox'],['duration','Duration (seconds)','slider']]
+      : [['generate_audio','Generate Audio','checkbox'],['format','Output Format',['mp4','mov']],
+        ['seed','Seed','input'],['negative','Negative Prompt (advisory)','textarea']];
+    const fields = [...classes(section,'ChatMessageCustomUIButton_component__'),
+      ...classes(section,'ChatMessageCustomUIButton_toggleSwitch__')].filter(node=>
+      classes(node,'Label_label__').some(label=>label.textContent.trim()));
+    if (tab === 'Basic') {
+      const controlFor = label => fields.filter(node=>same(classes(node,'Label_label__').map(x=>x.textContent.trim()).filter(Boolean),[label]))
+        .flatMap(node=>list(node,'input,select'));
+      const draft=controlFor('Draft Mode'), custom=controlFor('Custom Duration');
+      require(draft.length===1 && ['off','draft','final'].includes(draft[0].value)
+        && custom.length===1 && custom[0].type==='checkbox',code);
+      specs=specs.filter(([key])=>(key!=='resolution'||draft[0].value==='off')&&(key!=='duration'||custom[0].checked));
+      if (draft[0].value==='final') specs.push(['draft_id','Draft ID','input']);
+    }
+    require(fields.length === specs.length, code);
+    const result = {tabs};
+    for (const [key,label,kind] of specs) {
+      const matches = fields.filter(node=>same(classes(node,'Label_label__').map(x=>x.textContent.trim()).filter(Boolean),[label]));
+      require(matches.length === 1, code);
+      const field = matches[0], controls = list(field,'input,select,textarea,[role="slider"],[data-pdl-toggle-group]');
+      // The new Draft ID field can remain at opacity:0 while Poe animates it
+      // into view. Only our own pending switch to final may wait for this
+      // exact field; do not write through hidden/disabled controls.
+      if (key==='draft_id' && state.seedanceWrite?.key==='draft' && state.seedanceWrite.value==='final'
+        && controls.length===1 && controls[0].localName==='input' && controls[0].type==='text'
+        && !disabled(controls[0]) && !controls[0].readOnly && win.getComputedStyle(field).opacity==='0'
+        && visible(controls[0],null,field)) fail('DAILY_PAGE_CONDITIONAL_CONTROL_PENDING');
+      require(controls.length === 1 && available(controls[0]), code);
+      const control = controls[0];
+      if (Array.isArray(kind)) {
+        require(control.localName === 'select' && same(list(control,'option').map(x=>x.value),kind)
+          && list(control,'option').every(x=>!x.disabled),code);
+      } else if (kind === 'ratio') {
+        const buttons = list(control,'button'), options = profiles[state.job.model.profile].specs.find(s=>s[0]===key)[3];
+        require(control.getAttribute('role') === 'group' && control.hasAttribute('data-pdl-toggle-group')
+          && same(buttons.map(x=>x.getAttribute('data-value')),options.filter(x=>x!=='auto'))
+          && buttons.every(x=>available(x) && x.hasAttribute('data-pdl-toggle-group-item')
+            && x.textContent.trim()===x.getAttribute('data-value')
+            && ['true','false'].includes(x.getAttribute('aria-checked'))
+            && x.getAttribute('data-state')===(x.getAttribute('aria-checked')==='true'?'on':'off'))
+          && buttons.filter(x=>x.getAttribute('aria-checked')==='true').length<=1,code);
+      } else if (kind === 'slider') {
+        require(control.getAttribute('role')==='slider' && control.hasAttribute('data-pdl-slider-thumb')
+          && control.getAttribute('aria-valuemin')==='4' && control.getAttribute('aria-valuemax')==='30'
+          && control.getAttribute('aria-orientation')==='horizontal'
+          && /^(?:[4-9]|[12][0-9]|30)$/u.test(control.getAttribute('aria-valuenow')??''),code);
+      } else require(control.localName===(kind==='checkbox'?'input':kind)
+        && (kind!=='checkbox'||control.type==='checkbox') && (kind!=='input'||control.type==='text'),code);
+      result[key]=control;
+    }
+    return result;
+  }
+  function seedanceValue(key, node) {
+    if (key==='task') return seedanceModes[node.value];
+    if (key==='duration') return node.getAttribute('aria-valuenow');
+    if (key==='aspect_ratio') return list(node,'button').find(x=>x.getAttribute('aria-checked')==='true')?.getAttribute('data-value') ?? 'auto';
+    if (['custom','generate_audio'].includes(key)) return node.checked;
+    return node.value;
+  }
+  function seedanceSet(key,node,wanted) {
+    if (seedanceValue(key,node)===wanted) return;
+    if (key==='aspect_ratio') {
+      const button=list(node,'button').find(x=>wanted==='auto'?x.getAttribute('aria-checked')==='true':x.getAttribute('data-value')===wanted);
+      require(button,'DAILY_PAGE_PARAMETERS_UNAVAILABLE');button.click();return;
+    }
+    if (typeof wanted==='boolean') {node.click();return;}
+    if (key==='duration') {
+      require(typeof win.KeyboardEvent==='function' && typeof node.focus==='function','DAILY_PAGE_PARAMETERS_UNAVAILABLE');
+      node.focus({preventScroll:true});
+      const current=Number(seedanceValue(key,node)), target=Number(wanted), distance=Math.abs(target-current);
+      // One key per render: a burst of ArrowRight events can all read the same
+      // previous value. Endpoints keep the longest adjustment within 13 polls.
+      const action=1+target-4<distance?'Home':1+30-target<distance?'End':target>current?'ArrowRight':'ArrowLeft';
+      const next=action==='Home'?4:action==='End'?30:current+(action==='ArrowRight'?1:-1);
+      for (const type of ['keydown','keyup'])
+        node.dispatchEvent(new win.KeyboardEvent(type,{key:action,code:action,bubbles:true,cancelable:true}));
+      return String(next);
+    }
+    if (key==='task') wanted=Object.keys(seedanceModes).find(native=>seedanceModes[native]===wanted);
+    const proto=node.localName==='select'?win.HTMLSelectElement.prototype
+      :node.localName==='textarea'?win.HTMLTextAreaElement.prototype:win.HTMLInputElement.prototype;
+    const setter=Object.getOwnPropertyDescriptor(proto,'value')?.set;
+    require(setter,'DAILY_PAGE_PARAMETERS_UNAVAILABLE');setter.call(node,wanted);
+    for (const type of ['input','change']) node.dispatchEvent(new win.Event(type,{bubbles:true}));
+  }
+  function seedanceStep(state, readOnly=false) {
+    const p=state.job.parameters, v2=state.job.model.profile==='seedance-25-el-video-v2';
+    const draft=v2?p.draft:'off', custom=v2?p.custom:true;
+    // Conditional controls are upstream semantics: draft=480p, final=1080p;
+    // duration is dormant when custom=false. Never claim an absent control was set.
+    const basic={task:p.task,draft,...(draft==='off'?{resolution:p.resolution}:{}),
+      aspect_ratio:p.aspect_ratio,...(custom?{duration:p.duration}:{}),custom,
+      ...(draft==='final'?{draft_id:state.job.seedance_draft.draft_id}:{})};
+    const advanced={generate_audio:p.generate_audio,format:v2?p.format:'mp4',seed:v2?p.seed:'',negative:v2?p.negative:''};
+    const check=(tab,wanted)=>{
+      const controls=seedanceControls(state,tab);
+      require(Object.entries(wanted).every(([k,v])=>seedanceValue(k,controls[k])===v),'DAILY_PAGE_PARAMETERS_MISMATCH');
+    };
+    const apply=(tab,wanted)=>{
+      let controls;
+      try { controls=seedanceControls(state,tab); }
+      catch(error) { if(error.dailyCode==='DAILY_PAGE_CONDITIONAL_CONTROL_PENDING')return false;throw error; }
+      const pending=state.seedanceWrite;
+      if(pending) {
+        require(pending.tab===tab && seedanceValue(pending.key,controls[pending.key])===pending.value,
+          'DAILY_PAGE_PARAMETERS_MISMATCH');
+        state.seedanceWrite=null;
+      }
+      for(const [key,value] of Object.entries(wanted)) {
+        if(seedanceValue(key,controls[key])===value) continue;
+        const applied=own(()=>seedanceSet(key,controls[key],value));
+        // Multiple events in one call can use the same rendered settings and
+        // overwrite an earlier field. Verify this write on the next Host poll
+        // before changing another field; a reverted write is never retried.
+        state.seedanceWrite={tab,key,value:key==='duration'?applied:value};
+        return false;
+      }
+      return true;
+    };
+    const switchTab=tab=>{
+      const tabs=seedanceControls(state).tabs, target=tabs[tab==='Basic'?0:1];
+      if (!has(target,'Tab_isActive__')) own(()=>target.click());
+    };
+    if (!state.seedanceStage) {switchTab('Basic');state.seedanceStage='basic';return false;}
+    if (state.seedanceStage==='basic') {
+      if (readOnly) check('Basic',basic); else if(!apply('Basic',{draft})) return false;
+      // React updates the selected value before mounting/removing dependent
+      // controls (notably Draft ID). Let that render finish before looking up
+      // another field; the next poll still validates the complete exact layout.
+      state.seedanceStage='basic_custom';return false;
+    }
+    if (state.seedanceStage==='basic_custom') {
+      if (!readOnly && !apply('Basic',{custom})) return false;
+      state.seedanceStage='basic_apply';return false;
+    }
+    if (state.seedanceStage==='basic_apply') {
+      if (!readOnly && !apply('Basic',basic)) return false;
+      state.seedanceStage='basic_read';return false;
+    }
+    if (state.seedanceStage==='basic_read') {
+      check('Basic',basic);switchTab('Advanced');state.seedanceStage='advanced';return false;
+    }
+    if (state.seedanceStage==='advanced') {
+      if (readOnly) check('Advanced',advanced); else if(!apply('Advanced',advanced)) return false;
+      state.seedanceStage='advanced_read';return false;
+    }
+    if (state.seedanceStage==='advanced_read') {
+      check('Advanced',advanced);switchTab('Basic');state.seedanceStage='final';return false;
+    }
+    require(state.seedanceStage==='final','DAILY_PAGE_PARAMETERS_MISMATCH');
+    check('Basic',basic);return true;
+  }
   function parameterValue(state, key, control) {
     if (isVideo(state.job)) {
       if (key === 'aspect_ratio') return list(control, 'button').find(button => button.getAttribute('aria-checked') === 'true').getAttribute('data-value');
-      if (key === 'task') return ({auto: 'Auto', reference_to_video: 'Use references'})[control.value] ?? control.value;
+      if (key === 'task') return ({auto: 'Auto', reference_to_video: 'Use references',image_to_video:'First and last frame (2 images)',extend:'Extend scene'})[control.value] ?? control.value;
       if (key === 'resolution') return control.value === '4k' ? '4K' : control.value;
     }
     return typeof state.job.parameters[key] === 'boolean' ? control.checked : control.value;
@@ -1406,7 +1713,7 @@ function createDailyPageAdapter({document: doc = globalThis.document,
     if (parameterValue(state, key, control) === wanted) return;
     if (isVideo(state.job)) {
       if (key === 'aspect_ratio') { list(control, 'button').find(button => button.getAttribute('data-value') === wanted).click(); return; }
-      if (key === 'task') wanted = ({Auto: 'auto', 'Use references': 'reference_to_video'})[wanted];
+      if (key === 'task') wanted = ({Auto: 'auto', 'Use references': 'reference_to_video','First and last frame (2 images)':'image_to_video','Extend scene':'extend'})[wanted];
       else if (wanted === '4K') wanted = '4k';
     }
     if (typeof wanted === 'boolean') { control.click(); return; }
@@ -1447,14 +1754,14 @@ function createDailyPageAdapter({document: doc = globalThis.document,
     state.phase = 'READY';
     return {ok: true, code: 'DAILY_PAGE_READY', ready: true, files: cards.length, parameters: {...state.job.parameters}};
   }
-  function bodyText(row) {
-    const boxes = classes(row, 'Message_selectableText__').filter(visible);
+  function bodyText(row, readable = visible) {
+    const boxes = classes(row, 'Message_selectableText__').filter(readable);
     require(boxes.length === 1, 'DAILY_PAGE_ANSWER_LAYOUT_UNVERIFIED');
     const block = new Set(['P', 'DIV', 'PRE', 'LI', 'UL', 'OL', 'BLOCKQUOTE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'TR']);
     const skip = new Set(['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SVG', 'SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'EMBED']);
     const walk = node => {
       if (node.nodeType === 3) return node.textContent;
-      if (node.nodeType !== 1 || !visible(node) || skip.has(node.tagName) || node.getAttribute('role') === 'button'
+      if (node.nodeType !== 1 || !readable(node) || skip.has(node.tagName) || node.getAttribute('role') === 'button'
         || has(node, 'MarkdownThinkingBlock_root__') || has(node, 'ChatMessageInputAttachments_container__')
         || has(node, 'Attachments_attachments__')) return '';
       if (node.tagName === 'BR') return '\n';
@@ -1481,7 +1788,7 @@ function createDailyPageAdapter({document: doc = globalThis.document,
     require(postedFiles(rows[0], state.job), 'DAILY_PAGE_POSTED_FILES_MISSING');
     const names = classes(rows[1], 'BotHeader_name__').filter(visible);
     require(names.length === 1 && names[0].textContent.trim() === state.job.model.label, 'DAILY_PAGE_MODEL_CHANGED');
-    const media = inspectDailyVideoResult(rows[1], visible);
+    const media = inspectDailyVideoResult(rows[1], visible,state.job);
     require(media.ready && Object.keys(state.video).every(key => media[key] === state.video[key]),
       'DAILY_VIDEO_SOURCE_CHANGED');
     return media;
@@ -1492,7 +1799,7 @@ function createDailyPageAdapter({document: doc = globalThis.document,
     require(!prior || (prior.questionId === user.id && prior.answerId === answer.id),
       'DAILY_VIDEO_BINDING_CHANGED');
     let media;
-    try { media = inspectDailyVideoResult(answer, visible); }
+    try { media = inspectDailyVideoResult(answer, visible,state.job); }
     catch (error) {
       // A completed answer can expose its attachment before mounting a player.
       // The counts alone are not a recognized video result. Reveal this exact
@@ -1603,7 +1910,10 @@ function createDailyPageAdapter({document: doc = globalThis.document,
         };
         const link = await inspectDailyVideoLink({window:win, inspect});
         if (!generic) require(link.available === true, 'DAILY_VIDEO_RECHECK_LINK_UNAVAILABLE');
+        const draftId=copy.model.profile==='seedance-25-el-video-v2'&&copy.parameters.draft==='draft'
+          ?seedanceDraftId(bodyText(rows[1])):null;
         const result = {ok:true, read_only:true, complete:true, ...link, binding,
+          ...(draftId?{draft_id:draftId}:{}),
           video:{mime:media.mime,width:media.width,height:media.height,duration:media.duration}};
         if(generic){state.cachedLink=result;state.linkUnavailable=link.available===false;}
         return result;
@@ -1706,7 +2016,7 @@ function createDailyPageAdapter({document: doc = globalThis.document,
         empty(p); currentNotices(p);
         const rows = linkOnly ? p.rows.slice(-2) : afterAnchor(p, copy);
         require(rows.length === 2 && rows[1].id === binding.answer_id, 'DAILY_VIDEO_BINDING_CHANGED');
-        const media = inspectDailyVideoResult(rows[1], visible);
+        const media = inspectDailyVideoResult(rows[1], visible,copy);
         require(media.ready, 'DAILY_VIDEO_RESULT_UNVERIFIED');
         candidate.video = Object.fromEntries(['source','mime','width','height','duration'].map(k=>[k,media[k]]));
         checkedVideo(candidate);
@@ -1860,12 +2170,15 @@ function createDailyPageAdapter({document: doc = globalThis.document,
           return {ok: true, code: 'DAILY_PAGE_PARAMETERS_PENDING', prepared: false,
             pending_reason: state.panel ? 'panel_initial' : 'panel_absent'};
         }
-        for (const key of Object.keys(state.job.parameters)) {
+        if (isSeedance(state.job)) {
+          if (!seedanceStep(state)) return {ok:true,code:'DAILY_PAGE_PARAMETERS_PENDING',prepared:false,pending_reason:'parameter_readback'};
+          state.parametersVerified=true;state.phase='PARAM_CLOSING';closePanel(state);
+        } else for (const key of Object.keys(state.job.parameters)) {
           // A previous change may replace sibling controls during a render.
           const control = panelControls(state)[key], wanted = state.job.parameters[key];
           own(() => setParameter(state, key, control, wanted));
         }
-        state.phase = 'PARAM_VERIFYING';
+        if (!isSeedance(state.job)) state.phase = 'PARAM_VERIFYING';
         // The native setter's immediate value does not prove that the page's
         // event handlers retained it. Read back on the next Host polling call.
         return {ok: true, code: 'DAILY_PAGE_PARAMETERS_PENDING', prepared: false, pending_reason: 'parameter_readback'};
@@ -1928,6 +2241,7 @@ function createDailyPageAdapter({document: doc = globalThis.document,
         const p = page(state), openers = list(p.main, `button[aria-label="${p.labels.additional}"]`).filter(visible);
         require(openers.length === 1 && !disabled(openers[0]), 'DAILY_PAGE_PARAMETERS_UNAVAILABLE');
         state.opener = openers[0]; state.panelOpening = true; state.referenceParametersVerified = false;
+        state.seedanceStage = null;
         state.panel = null; state.popoverId = null; state.panelCloseClicked = false;
         state.popoverTrigger = state.opener.getAttribute('data-state') === 'closed'
           && state.opener.getAttribute('aria-expanded') === 'false' && state.opener.getAttribute('data-action') === 'open'
@@ -1946,9 +2260,13 @@ function createDailyPageAdapter({document: doc = globalThis.document,
         }
         // Read only: uploading must not silently change the frozen task mode.
         // Reapplying a different mode here could reinterpret an accepted image.
-        const controls = panelControls(state);
-        require(Object.keys(state.job.parameters).every(key => parameterValue(state, key, controls[key])
-          === state.job.parameters[key]), 'DAILY_PAGE_PARAMETERS_MISMATCH');
+        if (isSeedance(state.job)) {
+          if (!seedanceStep(state,true)) return {ok:true,verified:false,pending_reason:'parameter_readback'};
+        } else {
+          const controls = panelControls(state);
+          require(Object.keys(state.job.parameters).every(key => parameterValue(state, key, controls[key])
+            === state.job.parameters[key]), 'DAILY_PAGE_PARAMETERS_MISMATCH');
+        }
         state.phase = 'REFERENCE_PARAM_CLOSING'; closePanel(state);
       }
       const final = page(state, {preparing: true});
@@ -2044,6 +2362,8 @@ function createDailyPageAdapter({document: doc = globalThis.document,
         state.video = video; state.questionId = user.id; state.answerId = answer.id; state.phase = 'COMPLETE';
         // The resource URL never crosses into Native or a caller-supplied fetch.
         return {...proof, code: 'DAILY_PAGE_COMPLETE', complete: true, answer_id: answer.id,
+          ...(state.job.model.profile==='seedance-25-el-video-v2'&&state.job.parameters.draft==='draft'
+            ?{draft_id:seedanceDraftId(bodyText(answer))}:{}),
           result_type: 'video', video: {mime: media.mime, width: media.width, height: media.height, duration: media.duration}};
       }
       if (isImage(state.job)) {

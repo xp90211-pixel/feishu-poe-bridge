@@ -175,7 +175,6 @@ def resume_removed_link(store, mid, observation, *, apply=False):
     from .daily_headless import read_health
     from .daily_image_browser import BrowserImageReads, reader_valid
     from .daily_image_results import MIMES, image_link_text
-    from .daily_model_support import IMAGE_MODEL
     from .daily_startup import read_json
     require(matches(TOKEN,mid) and type(observation) is dict and type(apply) is bool,
             'DAILY_IMAGE_CLOSE_ARGUMENT_INVALID')
@@ -188,15 +187,15 @@ def resume_removed_link(store, mid, observation, *, apply=False):
                 and row['size']==0 and row['local_ref'] is None and row['declared_size'] is None
                 and row['mime'] in MIMES and row['reader'] and reader_valid(json.loads(row['reader'])),
                 'DAILY_IMAGE_VERIFIED_LINK_REQUIRED')
-        delivery,image,_,binding=reads.context(c,mid)
+        delivery,image,job,binding=reads.context(c,mid)
         outbox=dict(c.execute('SELECT * FROM outbox WHERE id=?',(mid,)).fetchone())
-        expected=(f"[Poe / {IMAGE_MODEL}] 第{delivery['position']+1}张原图\n{image['source_url']}\n"
+        expected=(f"[Poe / {job['model']['id']}] 第{delivery['position']+1}张原图\n{image['source_url']}\n"
                   '请及时保存，链接有效期由Poe决定。\n直接回复本条“发送原图”可获取本次生成的全部原文件，不会重新生成。')
         require(delivery['kind'] in ('link','review_link','reader_review_link') and delivery['attempts']==0
                 and delivery['state']==delivery['outbox_state']=='FAILED' and delivery['delivery_paused']==1
                 and delivery['error_code']==outbox['error_code']==row['error_code']
                 and outbox['content'] in (encoded({'text':expected}),
-                                         encoded({'text':image_link_text(delivery['position'],image['source_url'])})),
+                                         encoded({'text':image_link_text(delivery['position'],image['source_url'],job['model']['id'])})),
                 'DAILY_IMAGE_VERIFIED_LINK_REQUIRED')
         launch=read_json(root/'.local/daily-headless-launch.json');browser=read_health(c)
         require(set(observation)=={'mode','launch_id','reader','binding','source_url','closed',

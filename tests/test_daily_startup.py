@@ -3,6 +3,7 @@ from contextlib import closing
 import json
 from pathlib import Path
 import subprocess
+import sqlite3
 import tempfile
 import time
 import types
@@ -225,6 +226,120 @@ class BrowserWakeTests(StartupFixture):
 
 
 class LoginLauncherTests(StartupFixture):
+    def test_database_busy_keeps_the_original_child_and_launcher_lock(self):
+        from bridge.daily_status import availability as current
+        busy = sqlite3.OperationalError('synthetic private message')
+        busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        reads, states, starts = [], [], []
+        child = Mock(pid=99, poll=Mock(return_value=None))
+        def observe(connection):
+            reads.append(1)
+            if len(reads) in (2, 3):
+                raise busy
+            return current(connection)
+        def popen(root, args):
+            starts.append(args[1])
+            return child
+        def wait(_):
+            value = read_json(self.root / '.local/daily-launcher-state.json')
+            states.append(value)
+            with self.assertRaisesRegex(BridgeError, 'GATEWAY_ALREADY_RUNNING'):
+                with ProcessLock(self.root / '.local/daily-launcher.lock'):
+                    pass
+            if len(states) == 4:
+                write_json(self.root / '.local/daily-launcher-worker.json',
+                           {'worker_id': starts[0], 'code': 'DAILY_SERVICE_CLOSED'})
+                child.poll.return_value = 0
+        before = self.dump()
+        with patch('bridge.daily_startup.availability', side_effect=observe):
+            self.assertEqual(supervise(self.root, wait=wait, popen=popen), 'DAILY_SERVICE_CLOSED')
+        self.assertEqual(len(starts), 1)
+        self.assertEqual([s['code'] for s in states[1:3]], ['DAILY_DATABASE_BUSY_WAITING'] * 2)
+        self.assertTrue(all(s['worker_pid'] == 99 and s['worker_id'] == starts[0] for s in states))
+        self.assertEqual(before, self.dump())
+        logs = (self.root / '.local/daily-startup.log').read_text(encoding='utf8')
+        self.assertNotIn('synthetic private message', logs)
+        self.assertEqual(logs.count('DAILY_DATABASE_BUSY_WAITING'), 1)
+        self.assertEqual(json.loads(logs.splitlines()[0])['sqlite_errorcode'], sqlite3.SQLITE_BUSY)
+
+    def test_pause_during_database_contention_never_spawns_another_worker(self):
+        from bridge.daily_status import availability as current
+        busy = sqlite3.OperationalError('synthetic')
+        busy.sqlite_errorcode = sqlite3.SQLITE_LOCKED
+        calls = []
+        child = Mock(pid=99, poll=Mock(return_value=None))
+        process = Mock(return_value=child)
+        def observe(connection):
+            calls.append(1)
+            if len(calls) == 2:
+                raise busy
+            return current(connection)
+        def wait(_):
+            if len(calls) == 1:
+                pause(self.root)
+            else:
+                self.assertEqual(read_json(self.root / '.local/daily-launcher-state.json')['code'],
+                                 'DAILY_DATABASE_BUSY_WAITING')
+                child.poll.return_value = 0
+        with patch('bridge.daily_startup.availability', side_effect=observe):
+            self.assertEqual(supervise(self.root, wait=wait, popen=process), 'DAILY_AUTOSTART_PAUSED')
+        process.assert_called_once()
+        self.assertTrue(settings(self.root)['paused'])
+
+    def test_noncontention_database_errors_are_not_retried(self):
+        for number in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_CANTOPEN, None):
+            error = sqlite3.OperationalError('synthetic')
+            if number is not None:
+                error.sqlite_errorcode = number
+            process, wait = Mock(), Mock()
+            with patch('bridge.daily_startup.availability', side_effect=error):
+                with self.assertRaises(sqlite3.OperationalError):
+                    supervise(self.root, wait=wait, popen=process)
+            process.assert_not_called()
+            wait.assert_not_called()
+
+    def test_replacement_waits_for_orphan_still_loading_sdk(self):
+        before = self.dump()
+        process = Mock()
+        def wait(_):
+            self.assertEqual(read_json(self.root / '.local/daily-launcher-state.json')['code'],
+                             'DAILY_WORKER_OWNED_WAITING')
+            pause(self.root)
+        with ProcessLock(self.root / '.local/daily-worker.lock'):
+            self.assertEqual(supervise(self.root, wait=wait, popen=process), 'DAILY_AUTOSTART_PAUSED')
+        process.assert_not_called()
+        self.assertEqual(before, self.dump())
+
+    def test_worker_lock_covers_sdk_start_and_releases_after_return(self):
+        from bridge.daily_startup import worker
+        path = self.root / '.local/result.json'
+        def run(*args, **kwargs):
+            with self.assertRaisesRegex(BridgeError, 'GATEWAY_ALREADY_RUNNING'):
+                with ProcessLock(self.root / '.local/daily-worker.lock'):
+                    pass
+            return {'state': 'CLOSED'}
+        with patch('bridge.daily_entry.run_daily', side_effect=run), \
+             patch('bridge.daily_credentials.read_secret', return_value='synthetic'):
+            self.assertEqual(worker(self.root, path, worker_id='a'*32), 'DAILY_SERVICE_CLOSED')
+        with ProcessLock(self.root / '.local/daily-worker.lock'):
+            pass
+
+    def test_unexpected_startup_error_records_safe_type_and_locations(self):
+        from bridge.daily_startup import login_main
+        error = sqlite3.OperationalError('secret user message')
+        error.sqlite_errorcode = sqlite3.SQLITE_CANTOPEN
+        fake_sys = types.SimpleNamespace()
+        with patch('bridge.daily_startup.sys', fake_sys), \
+             patch('bridge.daily_startup.supervise', side_effect=error):
+            self.assertEqual(login_main(self.root, ['--scheduled']), 2)
+        fake_sys.stdin.close()
+        text = (self.root / '.local/daily-startup.log').read_text(encoding='utf8')
+        record = json.loads(text)
+        self.assertEqual(record['exception_type'], 'OperationalError')
+        self.assertEqual(record['sqlite_errorcode'], sqlite3.SQLITE_CANTOPEN)
+        self.assertTrue(record['frames'])
+        self.assertNotIn('secret user message', text)
+
     def test_stop_and_disable_survive_new_launcher_without_spawn(self):
         pause(self.root)
         process = Mock()
