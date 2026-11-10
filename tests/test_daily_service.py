@@ -451,7 +451,7 @@ class DailyServiceTests(unittest.TestCase):
 
     def test_new_model_card_parameters_freeze_per_topic_and_followup(self):
         self.use_current_catalog()
-        for mid in ('Claude-Fable-5.1', 'Claude-Opus-5.5', 'Gemini-4-Argon', 'Muse-Wonder-1.0'):
+        for mid in ('Claude-Fable-5.2', 'Claude-Opus-5.5', 'Gemini-4-Argon', 'Muse-Wonder-1.0'):
             with self.subTest(mid=mid):
                 sid = self.message('synthetic question')['session_id']; self.deliver()
                 card = self.select_model(sid, mid)
@@ -523,7 +523,7 @@ class DailyServiceTests(unittest.TestCase):
     def test_retired_drafts_keep_question_and_files_but_cannot_start_or_refresh(self):
         entries=json.loads((Path(__file__).resolve().parents[1]/'config/models.example.json').read_text())
         for i,mid in enumerate(('Gemini-3.8-Flash','Grok-4.6','muse-spark-1-1','GPT-Image-2.5-Sunburst',
-                                'Gemini-Omni-1.1-Flash','Claude-Sonnet-5.5')):
+                                'Gemini-Omni-1.1-Flash','Claude-Sonnet-5.5','Claude-Fable-5.1')):
             user='retired-'+str(i)
             with self.subTest(mid=mid):
                 old=dict(next(m for m in entries if m['id']==mid),enabled=True)
@@ -554,7 +554,7 @@ class DailyServiceTests(unittest.TestCase):
     def test_retired_personal_default_requires_explicit_review_and_stale_selection_is_rejected(self):
         self.use_current_catalog()
         for i,mid in enumerate(('Gemini-3.8-Flash','Grok-4.6','muse-spark-1-1','GPT-Image-2.5-Sunburst',
-                                'Gemini-Omni-1.1-Flash','Claude-Sonnet-5.5')):
+                                'Gemini-Omni-1.1-Flash','Claude-Sonnet-5.5','Claude-Fable-5.1')):
             user='retired-'+str(i)
             scope=Scope('app','tenant',user,'chat-'+user).key()
             with self.store.transaction() as c:
@@ -589,10 +589,10 @@ class DailyServiceTests(unittest.TestCase):
         self.use_current_catalog()
         scope = Scope('app','tenant','alice','chat-alice').key()
         with self.store.transaction() as c:
-            c.execute('INSERT INTO daily_defaults(scope,model,parameters) VALUES(?,?,?)', (scope, 'Claude-Fable-5.1', '{}'))
+            c.execute('INSERT INTO daily_defaults(scope,model,parameters) VALUES(?,?,?)', (scope, 'Claude-Fable-5.2', '{}'))
         sid = self.message('do not silently start')['session_id']; self.deliver()
         topic = self.row('SELECT * FROM daily_sessions WHERE id=?', (sid,))
-        self.assertEqual(json.loads(topic['model'])['id'], 'Claude-Fable-5.1')
+        self.assertEqual(json.loads(topic['model'])['id'], 'Claude-Fable-5.2')
         reply = self.service.accept_card(self.callback(sid))
         self.assertEqual(reply['toast']['type'], 'error'); self.assertEqual(self.row('SELECT COUNT(*) n FROM tasks')['n'], 0)
         reply = self.service.accept_card(self.callback(sid, 'refresh_model'))
@@ -602,7 +602,7 @@ class DailyServiceTests(unittest.TestCase):
 
     def test_hidden_reasoning_rejects_old_form_and_refresh_preserves_other_settings(self):
         self.use_current_catalog()
-        for mid in ('Claude-Fable-5.1', 'Claude-Opus-5.5'):
+        for mid in ('Claude-Fable-5.2', 'Claude-Opus-5.5'):
             with self.subTest(mid=mid):
                 sid = self.message('keep question')['session_id']; self.deliver()
                 self.select_model(sid, mid)
@@ -626,7 +626,7 @@ class DailyServiceTests(unittest.TestCase):
 
     def test_hidden_reasoning_does_not_rewrite_frozen_true_or_personal_defaults(self):
         self.use_current_catalog()
-        for mid in ('Claude-Fable-5.1', 'Claude-Opus-5.5'):
+        for mid in ('Claude-Fable-5.2', 'Claude-Opus-5.5'):
             with self.subTest(mid=mid):
                 current = self.catalog.get(mid)
                 old_model = json.loads(json.dumps(current))

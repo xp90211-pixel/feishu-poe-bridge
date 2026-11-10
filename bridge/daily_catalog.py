@@ -15,6 +15,10 @@ PARAMETER_PROFILES = {
     'claude-fable-v1': ('Claude-Fable-5.1', {
         'web_search': [False, True], 'reasoning_effort': ['low', 'medium', 'high', 'xhigh', 'max'],
         'show_reasoning': [False, True]}),
+    # Exact logged-in controls observed 2026-11-10; retain the 5.1 contract.
+    'claude-fable-52-v1': ('Claude-Fable-5.2', {
+        'web_search': [False, True], 'reasoning_effort': ['low', 'medium', 'high', 'xhigh', 'max'],
+        'show_reasoning': [False, True]}),
     'gemini-flash-v1': ('Gemini-3.8-Flash', {
         'web_search': [False, True], 'thinking_level': ['low', 'medium', 'high']}),
     'grok-v1': ('Grok-4.6', {

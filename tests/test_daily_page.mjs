@@ -507,6 +507,9 @@ test('mixed or changed UI language cannot alter the configured task or click a c
 // Independently transcribed real controls, including the two grouped layouts.
 // The catalog supplies the task, not the DOM: a mismatched mapping must fail.
 const observedControls = {
+  // Exact logged-in Fable 5.2 controls, 2026-11-10.
+  'Claude-Fable-5.2': [['Generation', 'Web Search', null],
+    ['Generation', 'Effort', ['low','medium','high','xhigh','max']], ['Generation', 'Show reasoning', null]],
   'Claude-Fable-5.1': [['Generation', 'Web Search', null],
     ['Generation', 'Effort', ['low','medium','high','xhigh','max']], ['Generation', 'Show reasoning', null]],
   'Gemini-3.8-Flash': [['Web Search', 'Enable Web Search', null],
@@ -1042,7 +1045,7 @@ test('a completed reader video with unsupported HEAD falls back to its original 
 
 test('generic reader waits for main hydration and the exact answer across active and historical text models',async()=>{
   const models=catalog.filter(m=>!m.profile.startsWith('omni')&&!m.profile.startsWith('sunburst')&&!m.profile.startsWith('seedance'));
-  assert.equal(models.length,11);
+  assert.equal(models.length,12);
   for(const model of models){
     const f=fixture(),j=job({model,target_url:model.url,
       parameters:Object.fromEntries(Object.entries(model.parameters).map(([key,value])=>[key,value.default]))});

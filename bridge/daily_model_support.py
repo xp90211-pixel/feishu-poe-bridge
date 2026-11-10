@@ -4,13 +4,13 @@ import time
 
 from .daily_store import require
 
-CAPABILITY = 'daily-models-20261106-v4'
+CAPABILITY = 'daily-models-20261110-v1'
 # Old workers may connect for controlled maintenance, but cannot claim the new
 # catalog's jobs until the actual worker and gateway advertise this capability.
-PREVIOUS_CAPABILITY = 'daily-models-20261106-v3'
+PREVIOUS_CAPABILITY = 'daily-models-20261106-v4'
 MODELS = ('Grok-4.7', 'GPT-6-Astra', 'Claude-Opus-5.5', 'GPT-Image-2.5-Sunburst',
           'Gemini-4-Argon', 'Muse-Wonder-1.0', 'Claude-Sonnet-5.5', 'GPT-Image-2.6-Sunburst',
-          'Gemini-Omni-1.2-Flash', 'Seedance-2.5-EL')
+          'Gemini-Omni-1.2-Flash', 'Seedance-2.5-EL', 'Claude-Fable-5.2')
 IMAGE_MODEL = 'GPT-Image-2.6-Sunburst'
 IMAGE_PROFILE = 'sunburst-26-image-v1'
 IMAGE_PROFILES = {'GPT-Image-2.5-Sunburst': 'sunburst-image-v1',

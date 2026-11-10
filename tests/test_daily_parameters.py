@@ -73,7 +73,7 @@ class ParameterCatalogTests(unittest.TestCase):
 
     def test_hidden_fixed_field_is_supplied_but_cannot_be_enabled_by_a_forged_form(self):
         entries=json.loads((Path(__file__).resolve().parents[1]/'config/models.example.json').read_text(encoding='utf-8'))
-        for mid in ('Claude-Fable-5.1','Claude-Opus-5.5'):
+        for mid in ('Claude-Fable-5.2','Claude-Opus-5.5'):
             model=next(m for m in entries if m['id']==mid)
             catalog=DailyCatalog([model]); defaults=catalog.defaults(mid)
             raw={k:json.dumps(v) for k,v in defaults.items() if k!='show_reasoning'}

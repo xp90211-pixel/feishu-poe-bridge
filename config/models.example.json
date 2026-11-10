@@ -11,7 +11,15 @@
     }
   },
   {
-    "id": "Claude-Fable-5.1", "url": "https://poe.com/Claude-Fable-5.1", "profile": "claude-fable-v1", "enabled": true,
+    "id": "Claude-Fable-5.2", "url": "https://poe.com/Claude-Fable-5.2", "profile": "claude-fable-52-v1", "enabled": true,
+    "parameters": {
+      "web_search": {"options": [false, true], "default": false},
+      "reasoning_effort": {"options": ["low", "medium", "high", "xhigh", "max"], "default": "low"},
+      "show_reasoning": {"options": [false], "default": false, "hidden": true}
+    }
+  },
+  {
+    "id": "Claude-Fable-5.1", "url": "https://poe.com/Claude-Fable-5.1", "profile": "claude-fable-v1", "enabled": false,
     "parameters": {
       "web_search": {"options": [false, true], "default": false},
       "reasoning_effort": {"options": ["low", "medium", "high", "xhigh", "max"], "default": "low"},

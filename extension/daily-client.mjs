@@ -84,7 +84,7 @@ export class DailyNativeClient {
     });
     const hello=await this.request('hello',{video_capability:'omni-mp4-v1',reference_capability:'omni-reference-v1',
       recovery_capability:'omni-result-recovery-v1',link_capability:'omni-link-v1',wait_capability:'daily-result-wait-v1',
-      models_capability:'daily-models-20261106-v4',
+      models_capability:'daily-models-20261110-v1',
       prebind_capability:'daily-prebind-cleanup-v1',
       close_capability:RESULT_CLOSE_CAPABILITY,
       image_capability:IMAGE_READER_CAPABILITY,

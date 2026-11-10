@@ -110,7 +110,7 @@ class DailyRuntimeTests(unittest.TestCase):
             self.assertEqual(value['prebind_capability'], 'daily-prebind-cleanup-v1')
             self.assertEqual(value['close_capability'], 'daily-result-close-v1')
             self.assertFalse(runtime.image_results.enabled)
-            self.assertEqual(value['models_capability'], 'daily-models-20261106-v4')
+            self.assertEqual(value['models_capability'], 'daily-models-20261110-v1')
             self.assertTrue(value['connected'])
 
     def lock_busy(self):

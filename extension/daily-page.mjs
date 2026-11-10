@@ -27,6 +27,10 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
       ['web_search', 'Generation', 'Web Search', null],
       ['reasoning_effort', 'Generation', 'Effort', ['low', 'medium', 'high', 'xhigh', 'max']],
       ['show_reasoning', 'Generation', 'Show reasoning', null]]},
+    'claude-fable-52-v1': {id: 'Claude-Fable-5.2', specs: [
+      ['web_search', 'Generation', 'Web Search', null],
+      ['reasoning_effort', 'Generation', 'Effort', ['low', 'medium', 'high', 'xhigh', 'max']],
+      ['show_reasoning', 'Generation', 'Show reasoning', null]]},
     'gemini-flash-v1': {id: 'Gemini-3.8-Flash', specs: [
       ['web_search', 'Web Search', 'Enable Web Search', null],
       ['thinking_level', 'Thinking Level', 'Thinking Level', ['low', 'medium', 'high']]]},

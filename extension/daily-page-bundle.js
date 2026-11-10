@@ -919,7 +919,7 @@ function seedanceDraftId(text) {
 
 return Object.freeze({seedanceDraftId:seedanceDraftId});
 })();
-// daily-page.mjs sha256 6818fbdee9c91bb4dfff11e0136aa5036b5fee06a2615ede2d1eda69cc8504ae
+// daily-page.mjs sha256 676f0014ac63be86c3cab604147878c8262b3f2d4ba5d68bbed768a5107b2de2
 modules["daily-page.mjs"] = (()=>{
 // Ordinary daily path. Selectors are reused from the historical Poe adapters;
 // this module and fixtures do not establish current upstream compatibility.
@@ -947,6 +947,10 @@ function createDailyPageAdapter({document: doc = globalThis.document,
       ['verbosity', 'Verbosity', 'Verbosity', ['low', 'medium', 'high']],
       ['reasoning_effort', 'Reasoning', 'Reasoning Effort', ['none', 'low', 'medium', 'high', 'xhigh']]]},
     'claude-fable-v1': {id: 'Claude-Fable-5.1', specs: [
+      ['web_search', 'Generation', 'Web Search', null],
+      ['reasoning_effort', 'Generation', 'Effort', ['low', 'medium', 'high', 'xhigh', 'max']],
+      ['show_reasoning', 'Generation', 'Show reasoning', null]]},
+    'claude-fable-52-v1': {id: 'Claude-Fable-5.2', specs: [
       ['web_search', 'Generation', 'Web Search', null],
       ['reasoning_effort', 'Generation', 'Effort', ['low', 'medium', 'high', 'xhigh', 'max']],
       ['show_reasoning', 'Generation', 'Show reasoning', null]]},
