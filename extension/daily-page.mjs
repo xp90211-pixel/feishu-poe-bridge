@@ -50,6 +50,9 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
       ['web_search', 'Generation', 'Web Search', null],
       ['reasoning_effort', 'Generation', 'Effort', ['low', 'medium', 'high', 'xhigh', 'max']],
       ['show_reasoning', 'Generation', 'Show reasoning', null]]},
+    'gemini-carbon-v1': {id: 'Gemini-4-Carbon', specs: [
+      ['web_search', 'Web Search', 'Enable Web Search', null],
+      ['thinking_level', 'Thinking Level', 'Thinking Level', ['low', 'medium', 'high']]]},
     'gemini-argon-v1': {id: 'Gemini-4-Argon', specs: [
       ['web_search', 'Web Search', 'Enable Web Search', null],
       ['thinking_level', 'Thinking Level', 'Thinking Level', ['low', 'medium', 'high']]]},

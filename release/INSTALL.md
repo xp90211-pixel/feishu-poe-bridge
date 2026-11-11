@@ -1,6 +1,6 @@
 # Windows 安装与日常启停
 
-本说明对应 2026-11-10 默认分支的待验收候选源码。Claude-Fable-5.2 更新需取得当前分支源码；rc.6 及更早 Release 压缩包保持原快照，未包含本次更新。当前源码的模型能力和卡片交互见 [README](README.md)。同机升级须保留原数据、配置及扩展身份，不重新初始化。
+本说明对应 2026-11-11 默认分支的待验收候选源码。Gemini-4-Carbon 及此前 Claude-Fable-5.2 更新需取得当前分支源码；rc.6 及更早 Release 压缩包保持原快照，未包含这两次更新。当前源码的模型能力和卡片交互见 [README](README.md)。同机升级须保留原数据、配置及扩展身份，不重新初始化。
 
 当前可供新用户配置的是常规 Chrome 入口。需要 Windows x64、CPython 3.12 x64、已安装的 Chrome 132 或更高版本，以及可人工登录的 Poe 账号。现场使用 Chrome 153；其他版本的网页契约仍由实际检查决定。安装使用普通 Windows 用户权限。将源码解压到固定本地目录，后续不要移动已注册的项目目录。
 
@@ -69,7 +69,7 @@ if (-not (Test-Path -LiteralPath '.\.local\models.json')) {
 .\.venv\Scripts\python.exe -X utf8 -m bridge.daily_entry migrate-seedance-drafts
 ```
 
-随后在自己的模型目录启用所需的 `Gemini-Omni-1.2-Flash` / `Seedance-2.5-EL`，保留旧模型的禁用状态和历史记录。Fable 更新需从示例目录合并 `Claude-Fable-5.2` 的 `claude-fable-52-v1` 条目，并将5.1的 `enabled` 设为 `false`；保留其他模型的本地配置及全部历史绑定。单独这项替换不需要数据库迁移。须同步当前服务与扩展，确认实际 `daily-models-20261110-v1` 模型能力及 `daily-fable52-20261110-v1` worker；文件复制不等于已经加载。生成和完成草稿会消耗共享账号点数，确认前请核对配置与准确 Draft ID。非草稿模式不显示草稿交互，切换后点击“更新配置卡”。
+随后在自己的模型目录启用所需的 `Gemini-Omni-1.2-Flash` / `Seedance-2.5-EL`，保留旧模型的禁用状态和历史记录。Carbon 更新需从示例目录合并 `Gemini-4-Carbon` 的 `gemini-carbon-v1` 条目，并将 Argon 的 `enabled` 设为 `false`。此前 Fable 更新需合并 `Claude-Fable-5.2` 的 `claude-fable-52-v1` 条目，并将5.1的 `enabled` 设为 `false`；保留其他模型的本地配置及全部历史绑定。这两项模型替换本身不需要数据库迁移。须同步当前服务与扩展，确认实际 `daily-models-20261111-v1` 模型能力及 `daily-carbon-20261111-v1` worker；文件复制不等于已经加载。生成和完成草稿会消耗共享账号点数，确认前请核对配置与准确 Draft ID。非草稿模式不显示草稿交互，切换后点击“更新配置卡”。
 
 ## 4. 首次启动
 

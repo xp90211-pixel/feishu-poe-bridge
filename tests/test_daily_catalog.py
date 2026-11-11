@@ -15,7 +15,7 @@ class DailyCatalogTests(unittest.TestCase):
         expected = {
             'GPT-5.4-Nano': {'web_search', 'verbosity', 'reasoning_effort'},
             'Claude-Fable-5.2': {'web_search', 'reasoning_effort', 'show_reasoning'},
-            'Gemini-4-Argon': {'web_search', 'thinking_level'},
+            'Gemini-4-Carbon': {'web_search', 'thinking_level'},
             'Muse-Wonder-1.0': {'reasoning_effort'},
             'Grok-4.7': {'web_search', 'reasoning_effort'},
             'GPT-6-Astra': {'web_search', 'reasoning_effort'},
@@ -98,7 +98,7 @@ class DailyCatalogTests(unittest.TestCase):
             for ratio in ('16:9','9:16'):
                 self.assertEqual(catalog.validate(entry['id'],
                     {'task':'Auto','resolution':resolution,'aspect_ratio':ratio})['resolution'], resolution)
-        self.assertEqual(len(self.models), 17)
+        self.assertEqual(len(self.models), 18)
         self.assertFalse(next(m for m in self.models if m['id']==entry['id'])['enabled'])
 
     def test_omni_references_edits_and_native_aliases_are_not_declared_business_options(self):

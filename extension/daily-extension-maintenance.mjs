@@ -1,7 +1,7 @@
 import {prepareHeadlessReload} from './daily-headless-windows.mjs';
 // Bump BUILD with any deployed worker/import change that maintenance must verify.
 export const MAINTENANCE_CAPABILITY='daily-extension-maintenance-v1';
-export const WORKER_BUILD='daily-fable52-20261110-v1';
+export const WORKER_BUILD='daily-carbon-20261111-v1';
 const KEY='dailyExtensionMaintenance';
 const LOAD='dailyMaintenanceLoad';
 const fail=code=>Object.assign(new Error(code),{code});

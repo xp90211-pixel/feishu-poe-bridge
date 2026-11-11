@@ -70,7 +70,14 @@
     }
   },
   {
-    "id": "Gemini-4-Argon", "url": "https://poe.com/Gemini-4-Argon", "profile": "gemini-argon-v1", "enabled": true,
+    "id": "Gemini-4-Carbon", "url": "https://poe.com/Gemini-4-Carbon", "profile": "gemini-carbon-v1", "enabled": true,
+    "parameters": {
+      "web_search": {"options": [false, true], "default": false},
+      "thinking_level": {"options": ["low", "medium", "high"], "default": "low"}
+    }
+  },
+  {
+    "id": "Gemini-4-Argon", "url": "https://poe.com/Gemini-4-Argon", "profile": "gemini-argon-v1", "enabled": false,
     "parameters": {
       "web_search": {"options": [false, true], "default": false},
       "thinking_level": {"options": ["low", "medium", "high"], "default": "low"}

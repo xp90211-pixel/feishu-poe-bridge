@@ -919,7 +919,7 @@ function seedanceDraftId(text) {
 
 return Object.freeze({seedanceDraftId:seedanceDraftId});
 })();
-// daily-page.mjs sha256 676f0014ac63be86c3cab604147878c8262b3f2d4ba5d68bbed768a5107b2de2
+// daily-page.mjs sha256 95f4c66f11faff2d53ea8e560b718c707f02aa2160d70ea5ceb45747c1c0d9ac
 modules["daily-page.mjs"] = (()=>{
 // Ordinary daily path. Selectors are reused from the historical Poe adapters;
 // this module and fixtures do not establish current upstream compatibility.
@@ -973,6 +973,9 @@ function createDailyPageAdapter({document: doc = globalThis.document,
       ['web_search', 'Generation', 'Web Search', null],
       ['reasoning_effort', 'Generation', 'Effort', ['low', 'medium', 'high', 'xhigh', 'max']],
       ['show_reasoning', 'Generation', 'Show reasoning', null]]},
+    'gemini-carbon-v1': {id: 'Gemini-4-Carbon', specs: [
+      ['web_search', 'Web Search', 'Enable Web Search', null],
+      ['thinking_level', 'Thinking Level', 'Thinking Level', ['low', 'medium', 'high']]]},
     'gemini-argon-v1': {id: 'Gemini-4-Argon', specs: [
       ['web_search', 'Web Search', 'Enable Web Search', null],
       ['thinking_level', 'Thinking Level', 'Thinking Level', ['low', 'medium', 'high']]]},

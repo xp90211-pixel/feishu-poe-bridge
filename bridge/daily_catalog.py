@@ -34,6 +34,10 @@ PARAMETER_PROFILES = {
     'claude-opus-v1': ('Claude-Opus-5.5', {
         'web_search': [False, True], 'reasoning_effort': ['low', 'medium', 'high', 'xhigh', 'max'],
         'show_reasoning': [False, True]}),
+    # Exact Carbon controls observed on the logged-in page, 2026-11-11.
+    # Keep Argon's independent contract for every historical frozen topic.
+    'gemini-carbon-v1': ('Gemini-4-Carbon', {
+        'web_search': [False, True], 'thinking_level': ['low', 'medium', 'high']}),
     # Exact native controls observed on the logged-in pages, 2026-10-14.
     'gemini-argon-v1': ('Gemini-4-Argon', {
         'web_search': [False, True], 'thinking_level': ['low', 'medium', 'high']}),
