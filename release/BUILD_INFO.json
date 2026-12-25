@@ -1,9 +1,10 @@
 {
   "release": "1.0.26-rc.7",
-  "source_commit": "0b589881739cbac53dbb9abe7cef0a1f66bfe03e",
+  "source_commit": "36132220b50d2ae0862d03a5528adec83fa2d1ec",
   "history_included": false,
   "regular_extension": "1.0.24",
   "headless_extension": "1.0.26",
   "headless_first_install_supported": false,
-  "license_added": false
+  "license_added": true,
+  "license": "MIT"
 }

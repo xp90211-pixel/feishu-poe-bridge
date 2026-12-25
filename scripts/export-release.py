@@ -17,7 +17,7 @@ import zipfile
 
 VERSION = '1.0.26-rc.7'
 SOURCE_ROOTS = {'bridge', 'config', 'examples', 'extension', 'scripts', 'tests', 'tools', 'release'}
-ROOT_FILES = {'.env.example', '.gitattributes', '.gitignore', 'package.json', 'package-lock.json',
+ROOT_FILES = {'LICENSE', '.env.example', '.gitattributes', '.gitignore', 'package.json', 'package-lock.json',
               'pyproject.toml', 'requirements-feishu.txt', 'requirements-feishu-win-py312.lock.txt',
               'requirements-pdf.txt'}
 TEXT_SUFFIXES = {'.py', '.mjs', '.js', '.json', '.html', '.css', '.ps1', '.txt', '.md'}
@@ -105,6 +105,7 @@ def extension_files(directory, manifest):
 
 def copy_extension(source, target, manifest):
     target.mkdir()
+    shutil.copyfile(source.parent / 'LICENSE', target / 'LICENSE')
     for name in extension_files(source,manifest):
         destination=target/name;destination.parent.mkdir(parents=True,exist_ok=True)
         shutil.copyfile(source/name,destination)
@@ -116,6 +117,8 @@ def export(root, output, commit):
     if output.exists() or not re.fullmatch('[0-9a-f]{40}', commit):
         raise ValueError('RELEASE_OUTPUT_EXISTS_OR_COMMIT_INVALID')
     names = source_names(root)
+    if 'LICENSE' not in names:
+        raise ValueError('RELEASE_LICENSE_MISSING')
     audit(root, names)
     source = output / 'source'
     source.mkdir(parents=True)
@@ -146,7 +149,7 @@ def export(root, output, commit):
     copy_extension(source/'extension',dedicated,manifest)
     info = {'release': VERSION, 'source_commit': commit, 'history_included': False,
             'regular_extension': '1.0.24', 'headless_extension': '1.0.26',
-            'headless_first_install_supported': False, 'license_added': False}
+            'headless_first_install_supported': False, 'license_added': True, 'license': 'MIT'}
     (source / 'release/BUILD_INFO.json').write_text(json.dumps(info, indent=2)+'\n', encoding='utf-8', newline='\n')
     # Recheck generated material too, before any final archives are created.
     audit(source, [p.relative_to(source).as_posix() for p in source.rglob('*') if p.is_file()])

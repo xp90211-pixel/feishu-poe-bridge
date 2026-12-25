@@ -50,7 +50,7 @@ Omni 1.2 提供自动、参考素材、首帧或首尾帧、延长视频。Seeda
 .\scripts\start-daily.ps1 -Mode Background
 ```
 
-共享账号的 owner 可查看对话，成员共用点数，运行依赖 owner 主机在线。服务离线时不能实时通知。详见 [安全与隐私](SECURITY.md)。源码不含本机配置、秘密、运行数据库、浏览器资料、现场日志或旧开发 Git 历史，未新增开源许可证。
+共享账号的 owner 可查看对话，成员共用点数，运行依赖 owner 主机在线。服务离线时不能实时通知。详见 [安全与隐私](SECURITY.md)。源码不含本机配置、秘密、运行数据库、浏览器资料、现场日志或旧开发 Git 历史。
 
 当前代码包含已部署的模型、恢复及卡片修复。最新历史 Draft ID 完成已通过相关模拟、真实卡片和 Poe 不发送准备，尚未做修复后的收费完成闭环；Sunburst 2.6 普通新题、Omni 新增模式及完整多人/大附件组合也不能按历史成功宣称通过。验证层级与剩余事项见 [更新说明](RELEASE_NOTES.md)。Neon 的单题实测覆盖低思考、联网关闭。其余参数和附件、多人组合仍待验收。
 
@@ -67,3 +67,9 @@ npm test
 ```powershell
 .\.venv\Scripts\python.exe -B .\scripts\export-release.py --output .\dist\v1.0.26-rc.7 --source-commit '完整40位源码提交'
 ```
+
+## 许可证
+
+本项目采用 [MIT 许可证](https://github.com/xp90211-pixel/feishu-poe-bridge/blob/HEAD/LICENSE)。第三方依赖沿用各自的许可证。
+
+分发本软件或其实质性部分时，请保留版权声明及许可文本。源码根目录和两个扩展包内的 `LICENSE` 文件均包含完整条款。rc.7 及更早版本的原始下载包发布于本次授权之前，未随包附带该文件。

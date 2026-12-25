@@ -7,6 +7,7 @@ name = "feishu-poe-bridge"
 version = "1.0.26rc7"
 description = "Windows local Feishu private-topic bridge to a signed-in Poe browser"
 requires-python = ">=3.11"
+license = {file = "LICENSE"}
 dependencies = []
 
 [tool.setuptools.packages.find]

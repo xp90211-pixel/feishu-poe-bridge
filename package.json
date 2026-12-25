@@ -1,6 +1,7 @@
 {
   "name": "feishu-poe-bridge-local-tests",
   "private": true,
+  "license": "MIT",
   "version": "1.0.26-rc.7",
   "description": "Offline DOM fixture tests only; no libraries are shipped in the extension.",
   "devDependencies": {

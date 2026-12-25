@@ -28,7 +28,8 @@ class ReleaseExportTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as directory:
                 target=Path(directory)/'extension'
                 release.copy_extension(root,target,manifest)
-                self.assertEqual({p.name for p in target.iterdir()},set(names)|{'manifest.json'})
+                self.assertEqual({p.name for p in target.iterdir()},set(names)|{'manifest.json','LICENSE'})
+                self.assertEqual((target/'LICENSE').read_bytes(),(root.parent/'LICENSE').read_bytes())
                 self.assertEqual(release.extension_files(target,manifest),names)
         self.assertNotIn('background.js',release.extension_files(root,dedicated))
 
@@ -50,9 +51,17 @@ class ReleaseExportTests(unittest.TestCase):
             listing = ['bridge/app.py', '.local/secret.json', 'docs/old-report.md',
                        '.agents/skills/private.md', 'outputs/screenshot.png',
                        'extension/manifest.json', '.env', 'tests/__pycache__/cache.py',
-                       'release/README.md', 'README.md']
+                       'release/README.md', 'README.md', 'LICENSE', 'nested/LICENSE']
             with patch.object(release.subprocess, 'check_output', return_value='\0'.join(listing).encode()):
-                self.assertEqual(release.source_names(root), ['bridge/app.py', 'extension/manifest.json', 'release/README.md'])
+                self.assertEqual(release.source_names(root), ['LICENSE', 'bridge/app.py', 'extension/manifest.json', 'release/README.md'])
+
+    def test_release_requires_license_before_writing_any_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / 'output'
+            with self.assertRaisesRegex(ValueError, 'RELEASE_LICENSE_MISSING'):
+                release.export(root, output, 'a' * 40)
+            self.assertFalse(output.exists())
 
     def test_material_credential_in_admitted_source_stops_export(self):
         with tempfile.TemporaryDirectory() as directory:
