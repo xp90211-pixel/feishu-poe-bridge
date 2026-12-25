@@ -50,6 +50,9 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
       ['web_search', 'Generation', 'Web Search', null],
       ['reasoning_effort', 'Generation', 'Effort', ['low', 'medium', 'high', 'xhigh', 'max']],
       ['show_reasoning', 'Generation', 'Show reasoning', null]]},
+    'gemini-neon-v1': {id: 'Gemini-4-Neon', specs: [
+      ['web_search', 'Web Search', 'Enable Web Search', null],
+      ['thinking_level', 'Thinking Level', 'Thinking Level', ['low', 'medium', 'high', 'xhigh']]]},
     'gemini-carbon-v1': {id: 'Gemini-4-Carbon', specs: [
       ['web_search', 'Web Search', 'Enable Web Search', null],
       ['thinking_level', 'Thinking Level', 'Thinking Level', ['low', 'medium', 'high']]]},
@@ -291,6 +294,41 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
     return bodies.length === 1 && classes(bodies[0], 'ChatMessageCustomUIButton_customUITopLevelContainer__').length === 1
       && close.length === 1 && has(close[0], 'Drawer_drawer_close__') && close[0].textContent.trim() === 'Close';
   }
+  // Poe can render Parameters as a modal portal beside #__next. Only the
+  // opener we clicked can own it. A login, consent or unrelated dialog must stop the task.
+  function responsiveClose(state, panel) {
+    const opener = state.opener;
+    if (!state.panelOpening || !panel?.matches('[role="dialog"][data-pdl-dialog-content][data-presentation="responsive"][data-size="md"]')
+      || panel.parentElement !== doc.body || !has(panel, 'Dialog_dialog_content__')
+      || !panel.id || (state.panel && panel !== state.panel)
+      || (state.responsiveId && state.responsiveId !== panel.id)
+      || !opener?.matches('button[data-button-custom-ui="true"][aria-haspopup="dialog"]')
+      || !has(opener, 'ChatMessageCustomUIButton_button__') || disabled(opener)
+      || !uiLabels.some(labels => labels.additional === opener.getAttribute('aria-label'))) return null;
+    const open = panel.getAttribute('data-state') === 'open';
+    if (open ? opener.getAttribute('aria-expanded') !== 'true' || opener.getAttribute('data-state') !== 'open'
+      || opener.getAttribute('aria-controls') !== panel.id
+      : !state.panelCloseClicked || state.responsiveId !== panel.id || panel.getAttribute('data-state') !== 'closed'
+        || opener.getAttribute('aria-expanded') !== 'false' || opener.getAttribute('data-state') !== 'closed') return null;
+    const roots = list(doc, 'body > #__next');
+    const titles = list(panel, '[data-pdl-dialog-header] > h2[data-pdl-dialog-title]');
+    const bodies = list(panel, '[data-pdl-dialog-body]');
+    const closes = list(panel, 'button[data-pdl-dialog-close-float]');
+    if (roots.length !== 1 || !roots[0].contains(opener) || !visible(opener, roots[0])
+      || list(doc, '[id]').filter(node => node.id === panel.id).length !== 1
+      || titles.length !== 1 || !titles[0].id || panel.getAttribute('aria-labelledby') !== titles[0].id
+      || titles[0].textContent.trim() !== (state.uiLocale === 'zh-CN' ? '参数' : 'Parameters')
+      || bodies.length !== 1 || classes(bodies[0], 'ChatMessageCustomUIButton_customUITopLevelContainer__').length !== 1
+      || classes(panel, 'ChatMessageCustomUIButton_customUITopLevelContainer__').length !== 1
+      || closes.length !== 1 || closes[0].parentElement !== panel || !has(closes[0], 'Dialog_dialog_close_button__')
+      || closes[0].textContent.trim() !== 'Close') return null;
+    return closes[0];
+  }
+  function controlsOpen(state, panel, animated) {
+    return responsiveClose(state, panel) ? panel.getAttribute('data-state') === 'open'
+      : panelLike(panel) && (panel.getAttribute('data-status') === 'open'
+        || (animated && panel.getAttribute('data-status') === 'initial'));
+  }
   function popoverTrigger(opener) {
     if (!opener?.matches('button[data-button-custom-ui="true"][aria-haspopup="dialog"]')
       || !uiLabels.some(labels=>opener.getAttribute('aria-label')===labels.additional)
@@ -320,18 +358,20 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
   }
   function panelPending(state) {
     if (!state.panel?.isConnected) return false;
+    if (state.responsiveId) return state.panel.getAttribute('data-state') !== 'closed' || visible(state.panel, null, state.panel);
     // A root opacity of zero is not dismissal. Wait for removal or a closed,
     // CSS-hidden panel; a collapsed opener alone cannot enable the composer.
     return state.popoverId ? state.panel.getAttribute('data-status') !== 'close'
       || visible(state.panel, null, state.panel) : visible(state.panel);
   }
   function closePanel(state) {
-    require(state.panel?.isConnected && panelLike(state.panel), 'DAILY_PAGE_PARAMETERS_UNAVAILABLE');
+    const modalClose = responsiveClose(state, state.panel);
+    require(state.panel?.isConnected && (modalClose || panelLike(state.panel)), 'DAILY_PAGE_PARAMETERS_UNAVAILABLE');
     if (state.panelCloseClicked) return;
     require(!state.popoverId || (ownedAnimatedPopover(state, state.panel)
       && visible(state.panel, null, state.panel)), 'DAILY_PAGE_PARAMETERS_UNAVAILABLE');
-    const closer = drawerLike(state.panel)
-      ? list(state.panel, 'button[data-pdl-drawer-close][data-pdl-drawer-trigger][data-action="close"]')[0] : state.opener;
+    const closer = modalClose || (drawerLike(state.panel)
+      ? list(state.panel, 'button[data-pdl-drawer-close][data-pdl-drawer-trigger][data-action="close"]')[0] : state.opener);
     require(closer?.isConnected && visible(closer) && !disabled(closer), 'DAILY_PAGE_PARAMETERS_UNAVAILABLE');
     state.panelCloseClicked = true;
     own(() => closer.click());
@@ -352,11 +392,18 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
     require(!list(doc, 'input[type="password"]').some(visible), 'DAILY_PAGE_LOGIN_REQUIRED');
     const dialogs = list(doc, '[role="dialog"],[role="alertdialog"],[aria-modal="true"],dialog[open]').filter(panel =>
       visible(panel) || (panel.matches('[role="dialog"][data-pdl-popover-overlay]')
-        && ['initial', 'open'].includes(panel.getAttribute('data-status')) && visible(panel, null, panel)));
+        && ['initial', 'open'].includes(panel.getAttribute('data-status')) && visible(panel, null, panel))
+      || (responsiveClose(state, panel) && visible(panel, null, panel)));
     for (const panel of dialogs) {
-      require(state.panelOpening && panelLike(panel) && (!state.panel || state.panel === panel), 'DAILY_PAGE_BLOCKED');
+      const modalClose = responsiveClose(state, panel);
+      require(state.panelOpening && (modalClose || (!state.responsiveId && panelLike(panel)))
+        && (!state.panel || state.panel === panel), 'DAILY_PAGE_BLOCKED');
+      if (modalClose) {
+        state.responsiveId = panel.id;
+        state.responsiveRoot = state.opener.closest('#__next');
+      }
       const animated = ownedAnimatedPopover(state, panel);
-      require(visible(panel) || animated, 'DAILY_PAGE_BLOCKED');
+      require(visible(panel) || animated || modalClose, 'DAILY_PAGE_BLOCKED');
       if (animated) state.popoverId = panel.id;
       state.panel = panel;
     }
@@ -370,6 +417,14 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
     // Read its model/empty draft during preparation or cleanup only. Never
     // bypass actual inert/CSS hiding or allow composer actions under a modal.
     let background = null, titleBackground = null;
+    if ((preparing || cleanup) && state.panelOpening && state.responsiveRoot) {
+      const root = state.responsiveRoot;
+      require(root.parentElement === doc.body && root.contains(main) && root.contains(state.opener),
+        'DAILY_PAGE_DOCUMENT_CHANGED');
+      // Only read the original conversation under this portal. The composer
+      // remains unavailable until both the modal and its accessibility mask clear.
+      if (root.matches('[aria-hidden="true"][data-aria-hidden="true"]')) background = root;
+    }
     if ((preparing || cleanup) && state.panelOpening && drawerLike(state.panel)
       && ['PARAM_OPENING', 'PARAM_VERIFYING', 'PARAM_CLOSING', 'REFERENCE_PARAM_OPENING', 'REFERENCE_PARAM_CLOSING', 'CLEANING'].includes(state.phase)) {
       const candidates = classes(main, 'ChatPageMainColumn_scrollSectionOverflow__');
@@ -546,11 +601,15 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
         || (node.textContent.trim() && (node.getAttribute('role') === 'status' || node.hasAttribute('aria-live'))));
     return pending;
   }
+  // Neon exposes these four English labels. Resolve the actual option value
+  // from the rendered select, including when Poe uses a different wire spelling.
+  const neonThinkingLevels = new Map([['Low','low'], ['Medium','medium'], ['High','high'], ['Extra High','xhigh']]);
+  const isNeonThinking = (state, key) => state.job.model.profile === 'gemini-neon-v1' && key === 'thinking_level';
+  const neonLevel = option => neonThinkingLevels.get((option.getAttribute('label') || option.textContent).trim());
   function panelControls(state) {
     const panel = state.panel;
     const animated = ownedAnimatedPopover(state, panel) ? panel : null;
-    require(panel?.isConnected && visible(panel, null, animated) && panelLike(panel)
-      && (panel.getAttribute('data-status') === 'open' || (animated && panel.getAttribute('data-status') === 'initial')),
+    require(panel?.isConnected && visible(panel, null, animated) && controlsOpen(state, panel, animated),
     'DAILY_PAGE_PARAMETERS_UNAVAILABLE');
     const containers = classes(panel, 'ChatMessageCustomUIButton_customUITopLevelContainer__');
     const container = containers[0], sections = list(container, '[data-pdl-collapsible-card-root]');
@@ -601,10 +660,14 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
       require(visible(control, null, animated) && !disabled(control) && !control.readOnly, 'DAILY_PAGE_PARAMETERS_UNAVAILABLE');
       const nativeOptions = video ? (key === 'task' ? ['auto', 'reference_to_video', 'image_to_video', 'extend']
         : ['360p', '720p', '1080p', '4k']) : options;
-      require(options ? control.localName === 'select'
-        && same(list(control, 'option').map(option => option.value), nativeOptions)
-        && list(control, 'option').every(option => !option.disabled)
-        : control.localName === 'input' && control.type === 'checkbox', 'DAILY_PAGE_PARAMETERS_UNAVAILABLE');
+      if (options) {
+        const items = list(control, 'option');
+        const values = items.map(option => option.value);
+        const keys = isNeonThinking(state, key) ? items.map(neonLevel) : values;
+        require(control.localName === 'select' && same(keys, nativeOptions)
+          && new Set(values).size === items.length && items.every(option => option.value && !option.disabled),
+        'DAILY_PAGE_PARAMETERS_UNAVAILABLE');
+      } else require(control.localName === 'input' && control.type === 'checkbox', 'DAILY_PAGE_PARAMETERS_UNAVAILABLE');
       result[key] = control;
     }
     require(new Set(Object.values(result)).size === specs.length, 'DAILY_PAGE_PARAMETERS_UNAVAILABLE');
@@ -617,8 +680,7 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
     const panel = state.panel, animated = ownedAnimatedPopover(state, panel) ? panel : null;
     const available = node => visible(node, null, animated) && !disabled(node) && !node.readOnly;
     const code = 'DAILY_PAGE_PARAMETERS_UNAVAILABLE';
-    require(panel?.isConnected && panelLike(panel) && visible(panel, null, animated)
-      && (panel.getAttribute('data-status') === 'open' || animated), code);
+    require(panel?.isConnected && visible(panel, null, animated) && controlsOpen(state, panel, animated), code);
     const containers = classes(panel, 'ChatMessageCustomUIButton_customUITopLevelContainer__');
     require(containers.length === 1, code);
     const sections = list(containers[0], '[data-pdl-collapsible-card-root]');
@@ -786,6 +848,11 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
     check('Basic',basic);return true;
   }
   function parameterValue(state, key, control) {
+    if (isNeonThinking(state, key)) {
+      const selected = list(control, 'option').find(option => option.value === control.value);
+      require(selected && neonLevel(selected), 'DAILY_PAGE_PARAMETERS_UNAVAILABLE');
+      return neonLevel(selected);
+    }
     if (isVideo(state.job)) {
       if (key === 'aspect_ratio') return list(control, 'button').find(button => button.getAttribute('aria-checked') === 'true').getAttribute('data-value');
       if (key === 'task') return ({auto: 'Auto', reference_to_video: 'Use references',image_to_video:'First and last frame (2 images)',extend:'Extend scene'})[control.value] ?? control.value;
@@ -795,6 +862,11 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
   }
   function setParameter(state, key, control, wanted) {
     if (parameterValue(state, key, control) === wanted) return;
+    if (isNeonThinking(state, key)) {
+      const option = list(control, 'option').find(item => neonLevel(item) === wanted);
+      require(option, 'DAILY_PAGE_PARAMETERS_UNAVAILABLE');
+      wanted = option.value;
+    }
     if (isVideo(state.job)) {
       if (key === 'aspect_ratio') { list(control, 'button').find(button => button.getAttribute('data-value') === wanted).click(); return; }
       if (key === 'task') wanted = ({Auto: 'auto', 'Use references': 'reference_to_video','First and last frame (2 images)':'image_to_video','Extend scene':'extend'})[wanted];
@@ -1250,7 +1322,8 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
         page(state, {preparing: true});
       }
       if (state.phase === 'PARAM_OPENING') {
-        if (!state.panel || (state.panel.getAttribute('data-status') === 'initial' && !ownedAnimatedPopover(state, state.panel))) {
+        if (!state.panel || (state.responsiveId && !visible(state.panel))
+          || (state.panel.getAttribute('data-status') === 'initial' && !ownedAnimatedPopover(state, state.panel))) {
           return {ok: true, code: 'DAILY_PAGE_PARAMETERS_PENDING', prepared: false,
             pending_reason: state.panel ? 'panel_initial' : 'panel_absent'};
         }
@@ -1327,6 +1400,7 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
         state.opener = openers[0]; state.panelOpening = true; state.referenceParametersVerified = false;
         state.seedanceStage = null;
         state.panel = null; state.popoverId = null; state.panelCloseClicked = false;
+        state.responsiveId = null; state.responsiveRoot = null;
         state.popoverTrigger = state.opener.getAttribute('data-state') === 'closed'
           && state.opener.getAttribute('aria-expanded') === 'false' && state.opener.getAttribute('data-action') === 'open'
           ? popoverTrigger(state.opener) : null;
@@ -1339,7 +1413,8 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
       require(same(cardsMetadata(p).map(card => card.name), state.job.files.map(file => file.name)),
         'DAILY_PAGE_FILES_CHANGED');
       if (state.phase === 'REFERENCE_PARAM_OPENING') {
-        if (!state.panel || (state.panel.getAttribute('data-status') === 'initial' && !ownedAnimatedPopover(state, state.panel))) {
+        if (!state.panel || (state.responsiveId && !visible(state.panel))
+          || (state.panel.getAttribute('data-status') === 'initial' && !ownedAnimatedPopover(state, state.panel))) {
           return {ok: true, verified: false, pending_reason: state.panel ? 'panel_initial' : 'panel_absent'};
         }
         // Read only: uploading must not silently change the frozen task mode.
@@ -1503,7 +1578,6 @@ export function createDailyPageAdapter({document: doc = globalThis.document,
         'DAILY_PAGE_FOREIGN_FILES');
       state.phase = 'CLEANING';
       if (panelPending(state)) {
-        require(state.opener?.isConnected && panelLike(state.panel), 'DAILY_PAGE_PARAMETERS_UNAVAILABLE');
         closePanel(state);
         if (panelPending(state)) return {ok: true, code: 'DAILY_PAGE_CLEANUP_PENDING', cleaned: false, pending_reason: 'panel_closing'};
       }

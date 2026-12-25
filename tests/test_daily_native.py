@@ -198,7 +198,7 @@ class DailyNativeTests(unittest.TestCase):
         self.host.close(); self.health(models_capability=CAPABILITY)
         self.host=DailyNativeHost(self.root,'chrome-extension://'+'a'*32+'/')
         self.addCleanup(self.host.close); self.session=None; self.call('hello',models_capability=CAPABILITY)
-        for mid, key in [('Claude-Opus-5.5','show_reasoning'), ('Gemini-4-Carbon','thinking_level'), ('Muse-Wonder-1.0','reasoning_effort')]:
+        for mid, key in [('Claude-Opus-5.5','show_reasoning'), ('Gemini-4-Neon','thinking_level'), ('Muse-Wonder-1.0','reasoning_effort')]:
             sid=self.f.message('synthetic parameter check')['session_id']; self.f.deliver()
             self.f.select_model(sid,mid)
             self.assertEqual(self.f.service.accept_card(self.f.callback(sid))['toast']['type'],'success')
@@ -244,7 +244,7 @@ class DailyNativeTests(unittest.TestCase):
         self.addCleanup(self.host.close);self.session=None;self.call('hello',models_capability=CAPABILITY)
         self.assertFalse(self.host.image_results.enabled)
         for i,mid in enumerate(('Grok-4.7','GPT-6-Astra','Claude-Opus-5.5',
-                               'Gemini-4-Carbon','Muse-Wonder-1.0')):
+                               'Gemini-4-Neon','Muse-Wonder-1.0')):
             user='user-'+str(i);sid=self.f.message('only synthetic text',user=user)['session_id'];self.f.deliver()
             callback=self.f.callback(sid,'model',operator=user);callback['event']['action']['option']=mid
             self.assertEqual(self.f.service.accept_card(callback)['toast']['type'],'success')
@@ -273,7 +273,7 @@ class DailyNativeTests(unittest.TestCase):
         self.host=DailyNativeHost(self.root,'chrome-extension://'+'a'*32+'/')
         self.addCleanup(self.host.close);self.session=None
         self.assertIsNone(self.call('hello',models_capability=PREVIOUS_CAPABILITY)['models_capability'])
-        for i,mid in enumerate(('Gemini-4-Carbon','Muse-Wonder-1.0','Claude-Opus-5.5')):
+        for i,mid in enumerate(('Gemini-4-Neon','Muse-Wonder-1.0','Claude-Opus-5.5')):
             user='new-'+str(i);sid=self.f.message('new model waiting for worker',user=user)['session_id'];self.f.deliver()
             choose=self.f.callback(sid,'model',operator=user);choose['event']['action']['option']=mid
             self.assertEqual(self.f.service.accept_card(choose)['toast']['type'],'success')

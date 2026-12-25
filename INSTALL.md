@@ -1,6 +1,6 @@
 # Windows 安装与日常启停
 
-本说明对应 2026-11-11 默认分支的待验收候选源码。Gemini-4-Carbon 及此前 Claude-Fable-5.2 更新需取得当前分支源码；rc.6 及更早 Release 压缩包保持原快照，未包含这两次更新。当前源码的模型能力和卡片交互见 [README](README.md)。同机升级须保留原数据、配置及扩展身份，不重新初始化。
+本说明对应 v1.0.26-rc.7 待验收候选版。升级前备份原数据、配置及扩展身份。模型设置见 [README](README.md)。
 
 当前可供新用户配置的是常规 Chrome 入口。需要 Windows x64、CPython 3.12 x64、已安装的 Chrome 132 或更高版本，以及可人工登录的 Poe 账号。现场使用 Chrome 153；其他版本的网页契约仍由实际检查决定。安装使用普通 Windows 用户权限。将源码解压到固定本地目录，后续不要移动已注册的项目目录。
 
@@ -69,7 +69,7 @@ if (-not (Test-Path -LiteralPath '.\.local\models.json')) {
 .\.venv\Scripts\python.exe -X utf8 -m bridge.daily_entry migrate-seedance-drafts
 ```
 
-随后在自己的模型目录启用所需的 `Gemini-Omni-1.2-Flash` / `Seedance-2.5-EL`，保留旧模型的禁用状态和历史记录。Carbon 更新需从示例目录合并 `Gemini-4-Carbon` 的 `gemini-carbon-v1` 条目，并将 Argon 的 `enabled` 设为 `false`。此前 Fable 更新需合并 `Claude-Fable-5.2` 的 `claude-fable-52-v1` 条目，并将5.1的 `enabled` 设为 `false`；保留其他模型的本地配置及全部历史绑定。这两项模型替换本身不需要数据库迁移。须同步当前服务与扩展，确认实际 `daily-models-20261111-v1` 模型能力及 `daily-carbon-20261111-v1` worker；文件复制不等于已经加载。生成和完成草稿会消耗共享账号点数，确认前请核对配置与准确 Draft ID。非草稿模式不显示草稿交互，切换后点击“更新配置卡”。
+随后在自己的模型目录启用所需的 `Gemini-Omni-1.2-Flash` 和 `Seedance-2.5-EL`。升级 Neon 时，从示例目录合并 `Gemini-4-Neon` 的 `gemini-neon-v1` 条目，将 Carbon 设为 `enabled: false`。保留原 Carbon 条目及其冻结绑定。来自更早版本时一并核对 Argon 和 Fable 5.1 已禁用，Fable 5.2 使用 `claude-fable-52-v1`。模型替换沿用已有数据库结构。启动后核对实际 Native 能力 `daily-models-20261123-v1` 和 worker `daily-neon-20261123-v1`。生成和完成草稿会消耗共享账号点数，确认前请核对配置与 Draft ID。草稿模式切换后点击“更新配置卡”。
 
 ## 4. 首次启动
 
@@ -127,7 +127,7 @@ if (-not (Test-Path -LiteralPath '.\.local\models.json')) {
 .\scripts\start-daily.ps1 -Mode Status
 ```
 
-resume 只登记原配置和原实例对应的请求，由在线且未暂停的网关核对后启动 Chrome；命令本身不创建后台浏览器。记录恢复请求后再执行 Stop/Disable 会取消未消费请求。必须取得新的同实例 Native 连接、Poe READY，以及 `daily-extension-maintenance-v1` / `daily-parameters-20261106-v1`，才算新能力生效；版本号和用户口头确认不能替代实际检查。
+resume 只登记原配置和原实例对应的请求，由在线且未暂停的网关核对后启动 Chrome；命令本身不创建后台浏览器。记录恢复请求后再执行 Stop/Disable 会取消未消费请求。必须取得新的同实例 Native 连接、Poe READY，以及 `daily-extension-maintenance-v1` / `daily-neon-20261123-v1`，才算新能力生效；版本号和用户口头确认不能替代实际检查。
 
 ### 用户已正常关窗但仍保留旧READY记录
 
@@ -151,7 +151,7 @@ resume 只登记原配置和原实例对应的请求，由在线且未暂停的�
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 -m bridge.daily_extension_maintenance prepare
 $bridgeMaintenanceRequest = '本次prepare返回的request_id'
-.\.venv\Scripts\python.exe -X utf8 -m bridge.daily_extension_maintenance finish --request-id $bridgeMaintenanceRequest --expect-build daily-parameters-20261106-v1 --wait-seconds 60
+.\.venv\Scripts\python.exe -X utf8 -m bridge.daily_extension_maintenance finish --request-id $bridgeMaintenanceRequest --expect-build daily-neon-20261123-v1 --wait-seconds 60
 .\.venv\Scripts\python.exe -X utf8 -m bridge.daily_extension_maintenance status
 ```
 

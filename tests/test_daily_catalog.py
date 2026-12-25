@@ -15,7 +15,7 @@ class DailyCatalogTests(unittest.TestCase):
         expected = {
             'GPT-5.4-Nano': {'web_search', 'verbosity', 'reasoning_effort'},
             'Claude-Fable-5.2': {'web_search', 'reasoning_effort', 'show_reasoning'},
-            'Gemini-4-Carbon': {'web_search', 'thinking_level'},
+            'Gemini-4-Neon': {'web_search', 'thinking_level'},
             'Muse-Wonder-1.0': {'reasoning_effort'},
             'Grok-4.7': {'web_search', 'reasoning_effort'},
             'GPT-6-Astra': {'web_search', 'reasoning_effort'},
@@ -28,6 +28,11 @@ class DailyCatalogTests(unittest.TestCase):
                 self.assertEqual(set(catalog.defaults(mid)), keys)
                 self.assertEqual(catalog.validate(mid, catalog.defaults(mid)), catalog.defaults(mid))
         self.assertIn('max', catalog.get('Claude-Fable-5.2')['parameters']['reasoning_effort']['options'])
+        self.assertEqual(catalog.get('Gemini-4-Neon')['parameters']['thinking_level']['options'],
+                         ['low', 'medium', 'high', 'xhigh'])
+        self.assertEqual(catalog.defaults('Gemini-4-Neon'), {'web_search': False, 'thinking_level': 'low'})
+        self.assertEqual(catalog.entries['Gemini-4-Carbon']['parameters']['thinking_level']['options'],
+                         ['low', 'medium', 'high'])
 
     def test_profiles_cannot_be_assigned_to_another_model_or_accept_unobserved_options(self):
         for index in range(len(self.models)):
@@ -98,7 +103,7 @@ class DailyCatalogTests(unittest.TestCase):
             for ratio in ('16:9','9:16'):
                 self.assertEqual(catalog.validate(entry['id'],
                     {'task':'Auto','resolution':resolution,'aspect_ratio':ratio})['resolution'], resolution)
-        self.assertEqual(len(self.models), 18)
+        self.assertEqual(len(self.models), 19)
         self.assertFalse(next(m for m in self.models if m['id']==entry['id'])['enabled'])
 
     def test_omni_references_edits_and_native_aliases_are_not_declared_business_options(self):

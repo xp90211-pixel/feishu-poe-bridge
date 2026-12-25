@@ -507,6 +507,10 @@ test('mixed or changed UI language cannot alter the configured task or click a c
 // Independently transcribed real controls, including the two grouped layouts.
 // The catalog supplies the task, not the DOM: a mismatched mapping must fail.
 const observedControls = {
+  // The signed-in Neon panel shows these four labels. The last option has
+  // an opaque fixture value to exercise lookup by its visible label.
+  'Gemini-4-Neon': [['Web Search', 'Enable Web Search', null],
+    ['Thinking Level', 'Thinking Level', [['low','Low'], ['medium','Medium'], ['high','High'], ['vendor-4','Extra High']]]],
   // Exact logged-in Carbon controls, 2026-11-11.
   'Gemini-4-Carbon': [['Web Search', 'Enable Web Search', null],
     ['Thinking Level', 'Thinking Level', ['low','medium','high']]],
@@ -549,8 +553,10 @@ function parameterFixture(mid, options = {}) {
     + observedControls[mid].filter(spec => spec[0] === heading).map(([,label,values]) =>
       `<div class="ChatMessageCustomUIButton_${values ? 'component' : 'toggleSwitch'}__observed">`
       + `<div class="Label_wrapper__observed"><label class="Label_label__observed"><span>${label}</span></label></div>`
-      + (values ? '<div class="Dropdown_root__observed"><select>' + values.map((value,index) =>
-        `<option value="${value}" ${index === values.length-1 ? 'selected' : ''}>${value}</option>`).join('') + '</select></div>'
+      + (values ? '<div class="Dropdown_root__observed"><select>' + values.map((option,index) => {
+        const [value, text] = Array.isArray(option) ? option : [option, option];
+        return `<option value="${value}" ${index === values.length-1 ? 'selected' : ''}>${text}</option>`;
+      }).join('') + '</select></div>'
         : '<label class="Switch_root__observed"><div><input type="checkbox"><span></span></div></label>') + '</div>').join('') + '</div>').join('');
   for (const checkbox of content.querySelectorAll('input')) {
     checkbox.checked = true; checkbox.addEventListener('click', () => { checkbox.checked = !checkbox.checked; });
@@ -683,6 +689,92 @@ test('image input stays generic and upload must preserve frozen aspect ratio and
 });
 
 }
+
+test('Neon maps Extra High to its own native option and rejects an ambiguous menu or changed readback', async () => {
+  for (const mode of ['success', 'duplicate-label', 'duplicate-value', 'reverted']) {
+    const {f,j} = parameterFixture('Gemini-4-Neon');
+    const select = f.panel.querySelector('select');
+    const last = select.lastElementChild;
+    select.value = 'medium';
+    j.parameters.thinking_level = 'xhigh';
+    if (mode === 'duplicate-label') last.textContent = 'High';
+    if (mode === 'duplicate-value') last.setAttribute('value', 'high');
+    assert.equal((await f.adapter.inspect(j)).ok, true);
+    const applied = await f.adapter.prepare(j);
+    if (mode.startsWith('duplicate')) {
+      assert.equal(applied.code, 'DAILY_PAGE_PARAMETERS_UNAVAILABLE');
+    } else {
+      assert.equal(applied.pending_reason, 'parameter_readback');
+      assert.equal(select.value, 'vendor-4');
+      if (mode === 'reverted') select.value = 'high';
+      const result = await f.adapter.prepare(j);
+      if (mode === 'success') assert.deepEqual(result.parameters, {web_search:false, thinking_level:'xhigh'});
+      else assert.equal(result.code, 'DAILY_PAGE_PARAMETERS_MISMATCH');
+    }
+    assert.equal(f.clicks(), 0);
+  }
+});
+
+function neonResponsivePanel(mode) {
+  const {f, j} = parameterFixture('Gemini-4-Neon', {locale:'zh-CN'});
+  const {doc, opener, panel} = f;
+  const root = doc.createElement('div');
+  root.id = '__next'; doc.body.append(root); root.append(doc.querySelector('main'));
+  const fields = panel.firstElementChild;
+  panel.removeAttribute('data-pdl-popover-overlay');
+  panel.className = 'Dialog_dialog_content__observed';
+  panel.id = 'neon-parameters';
+  for (const [key, value] of Object.entries({'data-pdl-dialog-content':'','data-size':'md',
+    'data-presentation':'responsive','aria-labelledby':'neon-title'})) panel.setAttribute(key, value);
+  panel.innerHTML = '<div><header data-pdl-dialog-header><h2 data-pdl-dialog-title id="neon-title">参数</h2></header>'
+    + '<div data-pdl-dialog-body></div></div>'
+    + '<button type="button" data-pdl-dialog-close-float class="Dialog_dialog_close_button__fixture">Close</button>';
+  panel.querySelector('[data-pdl-dialog-body]').append(fields);
+  opener.className = 'ChatMessageCustomUIButton_button__fixture';
+  opener.setAttribute('data-button-custom-ui','true'); opener.setAttribute('aria-haspopup','dialog');
+  opener.setAttribute('data-state','closed');
+  opener.addEventListener('click', () => {
+    opener.setAttribute('data-state','open');
+    opener.setAttribute('aria-controls', mode === 'foreign' ? 'another-dialog' : panel.id);
+    panel.removeAttribute('data-status'); panel.setAttribute('data-state','open');
+    root.setAttribute('aria-hidden','true'); root.setAttribute('data-aria-hidden','true');
+    if (mode === 'title') panel.querySelector('h2').textContent = 'Sign in';
+    if (mode === 'challenge') doc.body.insertAdjacentHTML('beforeend','<iframe title="challenge"></iframe>');
+    if (mode === 'inert') root.setAttribute('inert','');
+    if (mode === 'duplicate') doc.body.insertAdjacentHTML('beforeend','<div role="dialog">Other</div>');
+  });
+  panel.querySelector('[data-pdl-dialog-close-float]').addEventListener('click', () => {
+    panel.remove(); opener.setAttribute('aria-expanded','false'); opener.setAttribute('data-state','closed');
+    if (mode !== 'lingering') {root.removeAttribute('aria-hidden'); root.removeAttribute('data-aria-hidden');}
+  });
+  return {f, j, root};
+}
+
+test('Neon responsive modal reads its frozen controls and waits for the actual app mask to clear', async () => {
+  for (const mode of ['normal','lingering']) {
+    const {f,j,root} = neonResponsivePanel(mode);
+    assert.equal((await f.adapter.inspect(j)).ok, true);
+    assert.equal((await f.adapter.prepare(j)).pending_reason, 'parameter_readback');
+    let result = await f.adapter.prepare(j);
+    if (mode === 'lingering') {
+      assert.equal(result.pending_reason, 'panel_closing');
+      assert.equal(f.input.value,'');
+      root.removeAttribute('aria-hidden'); root.removeAttribute('data-aria-hidden');
+      result = await f.adapter.prepare(j);
+    }
+    assert.deepEqual(result.parameters, j.parameters);
+    assert.equal(result.prepared,true); assert.equal(f.clicks(),0);
+  }
+});
+
+test('unowned responsive panels, challenges, a second modal and actual inert content still block preparation', async () => {
+  for (const mode of ['foreign','title','challenge','duplicate','inert']) {
+    const {f,j} = neonResponsivePanel(mode);
+    assert.equal((await f.adapter.inspect(j)).ok, true);
+    assert.equal((await f.adapter.prepare(j)).ok, false, mode);
+    assert.equal(f.input.value,''); assert.equal(f.clicks(),0);
+  }
+});
 
 test('all advertised options, including Claude max and display toggle, match observed native controls', async () => {
   for (const mid of Object.keys(observedControls)) {
@@ -1048,7 +1140,7 @@ test('a completed reader video with unsupported HEAD falls back to its original 
 
 test('generic reader waits for main hydration and the exact answer across active and historical text models',async()=>{
   const models=catalog.filter(m=>!m.profile.startsWith('omni')&&!m.profile.startsWith('sunburst')&&!m.profile.startsWith('seedance'));
-  assert.equal(models.length,13);
+  assert.equal(models.length,14);
   for(const model of models){
     const f=fixture(),j=job({model,target_url:model.url,
       parameters:Object.fromEntries(Object.entries(model.parameters).map(([key,value])=>[key,value.default]))});

@@ -451,13 +451,15 @@ class DailyServiceTests(unittest.TestCase):
 
     def test_new_model_card_parameters_freeze_per_topic_and_followup(self):
         self.use_current_catalog()
-        for mid in ('Claude-Fable-5.2', 'Claude-Opus-5.5', 'Gemini-4-Carbon', 'Muse-Wonder-1.0'):
+        for mid in ('Claude-Fable-5.2', 'Claude-Opus-5.5', 'Gemini-4-Neon', 'Muse-Wonder-1.0'):
             with self.subTest(mid=mid):
                 sid = self.message('synthetic question')['session_id']; self.deliver()
                 card = self.select_model(sid, mid)
                 expected = self.catalog.defaults(mid)
                 if mid.startswith('Claude-'): expected.update(show_reasoning=False, reasoning_effort='max')
-                if mid == 'Gemini-4-Carbon': expected['thinking_level'] = 'high'
+                if mid == 'Gemini-4-Neon':
+                    self.assertIn('极高', json.dumps(card, ensure_ascii=False))
+                    expected['thinking_level'] = 'xhigh'
                 if mid == 'Muse-Wonder-1.0': self.assertIn('最低', json.dumps(card, ensure_ascii=False))
                 fields = []
                 for element in card['card']['data']['elements']:
@@ -523,7 +525,7 @@ class DailyServiceTests(unittest.TestCase):
     def test_retired_drafts_keep_question_and_files_but_cannot_start_or_refresh(self):
         entries=json.loads((Path(__file__).resolve().parents[1]/'config/models.example.json').read_text())
         for i,mid in enumerate(('Gemini-3.8-Flash','Grok-4.6','muse-spark-1-1','GPT-Image-2.5-Sunburst',
-                                'Gemini-Omni-1.1-Flash','Claude-Sonnet-5.5','Claude-Fable-5.1','Gemini-4-Argon')):
+                                'Gemini-Omni-1.1-Flash','Claude-Sonnet-5.5','Claude-Fable-5.1','Gemini-4-Argon','Gemini-4-Carbon')):
             user='retired-'+str(i)
             with self.subTest(mid=mid):
                 old=dict(next(m for m in entries if m['id']==mid),enabled=True)
@@ -546,7 +548,7 @@ class DailyServiceTests(unittest.TestCase):
                 self.assertEqual(self.row('SELECT * FROM daily_batches WHERE id=?',(batch['id'],)),batch)
                 self.assertEqual(self.row('SELECT * FROM daily_files WHERE id=?',(file['id'],)),file)
                 self.assertEqual(self.row('SELECT COUNT(*) n FROM tasks')['n'],0)
-                choose=self.callback(sid,'model',operator=user);choose['event']['action']['option']='Gemini-4-Carbon'
+                choose=self.callback(sid,'model',operator=user);choose['event']['action']['option']='Gemini-4-Neon'
                 self.assertEqual(self.service.accept_card(choose)['toast']['type'],'success')
                 self.assertEqual(self.row('SELECT * FROM daily_batches WHERE id=?',(batch['id'],)),batch)
                 self.assertEqual(self.row('SELECT * FROM daily_files WHERE id=?',(file['id'],)),file)
@@ -554,7 +556,7 @@ class DailyServiceTests(unittest.TestCase):
     def test_retired_personal_default_requires_explicit_review_and_stale_selection_is_rejected(self):
         self.use_current_catalog()
         for i,mid in enumerate(('Gemini-3.8-Flash','Grok-4.6','muse-spark-1-1','GPT-Image-2.5-Sunburst',
-                                'Gemini-Omni-1.1-Flash','Claude-Sonnet-5.5','Claude-Fable-5.1','Gemini-4-Argon')):
+                                'Gemini-Omni-1.1-Flash','Claude-Sonnet-5.5','Claude-Fable-5.1','Gemini-4-Argon','Gemini-4-Carbon')):
             user='retired-'+str(i)
             scope=Scope('app','tenant',user,'chat-'+user).key()
             with self.store.transaction() as c:

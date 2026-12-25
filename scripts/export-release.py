@@ -15,7 +15,7 @@ import subprocess
 import sys
 import zipfile
 
-VERSION = '1.0.26-rc.6'
+VERSION = '1.0.26-rc.7'
 SOURCE_ROOTS = {'bridge', 'config', 'examples', 'extension', 'scripts', 'tests', 'tools', 'release'}
 ROOT_FILES = {'.env.example', '.gitattributes', '.gitignore', 'package.json', 'package-lock.json',
               'pyproject.toml', 'requirements-feishu.txt', 'requirements-feishu-win-py312.lock.txt',

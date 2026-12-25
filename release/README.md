@@ -1,8 +1,8 @@
 # 飞书 × Poe 本地桥接
 
-**当前源码：2026-11-11 Gemini-4-Carbon 更新，待验收候选版。** 同一飞书企业内的成员分别私聊机器人，由 owner 的 Windows 服务、持久队列、Chrome 扩展和已登录的 Poe 网页处理，答案回到原飞书话题。不使用 Poe 官方 API 或逆向私有接口。
+**v1.0.26-rc.7 待验收候选版** 同一飞书企业内的成员分别私聊机器人，由 owner 的 Windows 服务、持久队列、Chrome 扩展和已登录的 Poe 网页处理，答案回到原飞书话题。不使用 Poe 官方 API 或逆向私有接口。
 
-本次更新位于仓库默认分支，下载当前分支源码可取得 Gemini-4-Carbon 接入及 Argon 新建退役，并保留此前 Claude-Fable-5.2 更新。最新已打包的 [v1.0.26-rc.6](https://github.com/xp90211-pixel/feishu-poe-bridge/releases/tag/v1.0.26-rc.6) 仍是 2026-11-08 快照，尚不包含 Carbon 和 Fable 5.2 更新；rc.1～rc.6 标签、发行说明及下载资产保持原样，本次不创建新 Release。Python/package 版本仍为 `1.0.26rc6` / `1.0.26-rc.6`；Chrome 组件版本仍为常规 `1.0.24`、专用 `1.0.26`。准确源码来源见 `release/BUILD_INFO.json` 的 `source_commit`，实际加载另核对 worker 和 Native 能力，不能仅凭组件版本号判断内容。
+[下载本版源码及扩展](https://github.com/xp90211-pixel/feishu-poe-bridge/releases/tag/v1.0.26-rc.7)。本版包含 Gemini-4-Neon 与 Claude-Fable-5.2 更新。Python 版本标识为 `1.0.26rc7`，npm 包版本为 `1.0.26-rc.7`。常规和专用扩展组件版本分别为 `1.0.24` 和 `1.0.26`。部署时以实际 worker 和 Native 能力确认所用源码。
 
 ## 日常使用
 
@@ -16,15 +16,15 @@
 
 | 用途 | 精确模型 | 示例目录 |
 | --- | --- | --- |
-| 文字 | Claude-Fable-5.2、Claude-Opus-5.5、GPT-6-Astra、Grok-4.7、Gemini-4-Carbon、Muse-Wonder-1.0 | 默认启用 |
+| 文字 | Claude-Fable-5.2、Claude-Opus-5.5、GPT-6-Astra、Grok-4.7、Gemini-4-Neon、Muse-Wonder-1.0 | 默认启用 |
 | 调试文字 | GPT-5.4-Nano | 默认启用，菜单提示仅调试用 |
 | 图片 | GPT-Image-2.6-Sunburst（图片模型） | 完成迁移及费用安排后由管理员启用 |
 | 视频 | Gemini-Omni-1.2-Flash（视频模型） | 完成迁移及费用安排后由管理员启用 |
 | 第三方视频 | Seedance-2.5-EL（非官方视频模型） | 完成迁移及费用安排后由管理员启用 |
 
-管理员在自己的模型目录维护启用状态；括号是菜单文字，不改变模型 ID 或 Poe 地址。Gemini-4-Argon、Claude-Fable-5.1、Gemini-3.8-Flash、Grok-4.6、muse-spark-1-1、Claude-Sonnet-5.5、GPT-Image-2.5-Sunburst、Gemini-Omni-1.1-Flash 已退出新话题选择；历史冻结话题和任务保持原模型，不静默替换。Argon 和 Fable 5.1 旧草稿及个人默认须明确重选，原问题和附件保留。
+管理员在自己的模型目录维护启用状态；括号是菜单文字，不改变模型 ID 或 Poe 地址。Gemini-4-Carbon、Gemini-4-Argon、Claude-Fable-5.1、Gemini-3.8-Flash、Grok-4.6、muse-spark-1-1、Claude-Sonnet-5.5、GPT-Image-2.5-Sunburst、Gemini-Omni-1.1-Flash 已退出新话题选择；历史冻结话题和任务保持原模型，不静默替换。Carbon、Argon 和 Fable 5.1 的旧草稿及个人默认须明确重选，原问题和附件保留。
 
-Carbon 已核对官方 @google 页面的联网搜索及三档思考级别（low/medium/high），使用独立 `gemini-carbon-v1` 契约，默认联网关闭、低思考。普通飞书入口选择 Carbon 后，专用无头 Chrome 实际执行并回读固定参数，唯一原话题收到 `31+22 → 53`，飞书页面已观察到答案。这只覆盖低思考、联网关闭的一题文字闭环，其他档位、附件及多人组合仍待验收。当前 worker 为 `daily-carbon-20261111-v1`，Native 模型能力为 `daily-models-20261111-v1`。
+Neon 支持联网搜索和低、中、高、极高四档思考，默认低思考、联网关闭。用此配置在普通飞书入口新建话题，Poe 实际回读了固定参数，35+24 的原话题唯一收到 59。当前 worker 为 `daily-neon-20261123-v1`，Native 模型能力为 `daily-models-20261123-v1`。此前 Carbon 的 31+22 原话题回复 53 属于该模型的历史验收。
 
 Fable 5.2 已核对官方页面的联网搜索、五档推理强度（low/medium/high/xhigh/max）与显示思考开关；新话题默认低推理、联网关闭、显示思考固定关闭并隐藏。此前普通飞书入口已完成参数回读及 `29+18 → 47` 原话题唯一回传；这一历史文字结果继续保留，不代表全部参数、附件或多人组合已验收。
 
@@ -52,7 +52,7 @@ Omni 1.2 提供自动、参考素材、首帧或首尾帧、延长视频。Seeda
 
 共享账号的 owner 可查看对话，成员共用点数，运行依赖 owner 主机在线。服务离线时不能实时通知。详见 [安全与隐私](SECURITY.md)。源码不含本机配置、秘密、运行数据库、浏览器资料、现场日志或旧开发 Git 历史，未新增开源许可证。
 
-当前代码包含已部署的模型、恢复及卡片修复。最新历史 Draft ID 完成已通过相关模拟、真实卡片和 Poe 不发送准备，尚未做修复后的收费完成闭环；Sunburst 2.6 普通新题、Omni 新增模式及完整多人/大附件组合也不能按历史成功宣称通过。验证层级与剩余事项见 [更新说明](RELEASE_NOTES.md)。本次源码同步复用已完成的 Carbon 及 Fable 5.2 实机结果，不追加 Poe 生成，整体继续标注待验收候选版。
+当前代码包含已部署的模型、恢复及卡片修复。最新历史 Draft ID 完成已通过相关模拟、真实卡片和 Poe 不发送准备，尚未做修复后的收费完成闭环；Sunburst 2.6 普通新题、Omni 新增模式及完整多人/大附件组合也不能按历史成功宣称通过。验证层级与剩余事项见 [更新说明](RELEASE_NOTES.md)。Neon 的单题实测覆盖低思考、联网关闭。其余参数和附件、多人组合仍待验收。
 
 开发环境另需 Node.js 22；以下仅构建和检查，不启动业务：
 
@@ -65,5 +65,5 @@ npm test
 重新导出时，使用 `release/BUILD_INFO.json` 中完整 `source_commit`；目标目录必须不存在：
 
 ```powershell
-.\.venv\Scripts\python.exe -B .\scripts\export-release.py --output .\dist\v1.0.26-rc.6 --source-commit '完整40位源码提交'
+.\.venv\Scripts\python.exe -B .\scripts\export-release.py --output .\dist\v1.0.26-rc.7 --source-commit '完整40位源码提交'
 ```
